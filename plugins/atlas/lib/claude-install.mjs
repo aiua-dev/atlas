@@ -8,7 +8,8 @@ import path from "node:path";
 // 不碰同一文件里的其它键,也不碰 settings.local.json(那是个人本地配置)。
 
 const SETTINGS_RELATIVE = path.join(".claude", "settings.json");
-export const DEFAULT_COMMAND = "atlas hook";
+export const DEFAULT_COMMAND = "atlas hook --platform claude";
+const LEGACY_COMMAND = "atlas hook";
 const DEFAULT_TIMEOUT = 15;
 
 function readSettings(file) {
@@ -31,7 +32,10 @@ export function claudeHookStatus(root, { command = DEFAULT_COMMAND } = {}) {
     const registered = commandRegistrations(readSettings(file)).some(
       (hook) => hook?.type === "command" && hook?.command === command
     );
-    return { registered, file };
+    const legacyRegistered = commandRegistrations(readSettings(file)).some(
+      (hook) => hook?.type === "command" && hook.command === LEGACY_COMMAND
+    );
+    return { registered, legacyRegistered, file };
   } catch (error) {
     return { registered: false, file, error: `settings.json 不是合法 JSON:${error.message}` };
   }
@@ -45,11 +49,22 @@ export function installClaudeHook(root, { command = DEFAULT_COMMAND, timeout = D
     (hook) => hook?.type === "command" && hook?.command === command
   );
 
-  if (alreadyRegistered) return { file, command, changed: false };
+  const hasLegacy = command === DEFAULT_COMMAND && commandRegistrations(settings).some(
+    (hook) => hook?.type === "command" && hook.command === LEGACY_COMMAND
+  );
+  if (alreadyRegistered && !hasLegacy) return { file, command, changed: false };
 
   const hooks = settings.hooks ?? {};
-  const entries = Array.isArray(hooks.UserPromptSubmit) ? [...hooks.UserPromptSubmit] : [];
-  entries.push({ hooks: [{ type: "command", command, timeout }] });
+  const entries = Array.isArray(hooks.UserPromptSubmit) ? hooks.UserPromptSubmit.map((entry) => ({
+    ...entry,
+    hooks: (Array.isArray(entry.hooks) ? entry.hooks : []).filter((hook) =>
+      !(alreadyRegistered && hasLegacy && hook?.type === "command" && hook.command === LEGACY_COMMAND)).map((hook) =>
+      command === DEFAULT_COMMAND && hook?.type === "command" && hook.command === LEGACY_COMMAND
+        ? { ...hook, command } : hook)
+  })).filter((entry) => entry.hooks.length > 0) : [];
+  if (!commandRegistrations({ hooks: { UserPromptSubmit: entries } }).some((hook) => hook?.command === command)) {
+    entries.push({ hooks: [{ type: "command", command, timeout }] });
+  }
 
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(
@@ -74,12 +89,13 @@ export function uninstallClaudeHook(root, { command = DEFAULT_COMMAND } = {}) {
     .map((entry) => ({
       ...entry,
       hooks: (Array.isArray(entry?.hooks) ? entry.hooks : []).filter(
-        (hook) => !(hook?.type === "command" && hook?.command === command)
+        (hook) => !(hook?.type === "command" && (hook.command === command ||
+          (command === DEFAULT_COMMAND && hook.command === LEGACY_COMMAND)))
       )
     }))
     .filter((entry) => entry.hooks.length > 0);
 
-  const changed = kept.length !== entries.length;
+  const changed = JSON.stringify(kept) !== JSON.stringify(entries);
   if (!changed) return { file, changed: false };
 
   const hooks = { ...settings.hooks };

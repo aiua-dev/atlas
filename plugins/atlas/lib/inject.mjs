@@ -11,11 +11,11 @@ import { readTrellisState, readWorkflowSteps } from "./trellis.mjs";
 //
 // 知识路由默认走混合检索(词法 + 嵌入语义 + 显式路由)。嵌入不可用时
 // queryHookContextWithEmbedding 内部退回同步结果,行为与旧版一致。
-export async function composeInjection({ root, prompt, payload, run, env = process.env }) {
-  const trellis = readTrellisState(root, { run });
+export async function composeInjection({ root, prompt, payload, platform, run, env = process.env }) {
+  const trellis = readTrellisState(root, { run, payload, platform, env });
   const actions = trellis.state
     ? formatActionsBlock(trellis.state, readWorkflowSteps(root, { run }))
-    : "";
+    : (trellis.error ? `[Atlas task state] 读取失败；以 Trellis 当前任务为准：${trellis.error}` : "");
 
   let context;
   try {

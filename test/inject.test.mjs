@@ -12,6 +12,7 @@ import {
 } from "../plugins/atlas/lib/claude-install.mjs";
 import { composeInjection } from "../plugins/atlas/lib/inject.mjs";
 import { parseCurrentTaskOutput, parseTaskStatus, readTrellisState, runCommand } from "../plugins/atlas/lib/trellis.mjs";
+import { installCodexHook } from "../plugins/atlas/lib/codex-hook.mjs";
 
 const repository = path.resolve(import.meta.dirname, "..");
 const fixture = path.join(import.meta.dirname, "fixtures", "project");
@@ -65,6 +66,92 @@ test("readTrellisState works against a real python3 process", { skip: hasPython(
   const state = readTrellisState(root);
   assert.equal(state.present, true);
   assert.equal(state.state, "no_task");
+});
+
+test("hook task lookup forwards payload identity through Trellis's resolver", { skip: hasPython() ? false : "python3 unavailable" }, (t) => {
+  const root = projectCopy();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const common = path.join(root, ".trellis/scripts/common");
+  fs.mkdirSync(common, { recursive: true });
+  fs.writeFileSync(path.join(common, "__init__.py"), "");
+  // A resolver double owns the opaque context key. Atlas must not manufacture
+  // a runtime filename or pick a task from another session on its own.
+  fs.writeFileSync(path.join(common, "active_task.py"), `
+def resolve_context_key(payload, platform=None, *, allow_environment_context=True):
+    assert platform in ("codex", "claude")
+    assert allow_environment_context is False
+    if payload.get("session_id") == "active-hook":
+        return "opaque-key-from-trellis"
+    return "another-session"
+`);
+  fs.writeFileSync(path.join(root, ".trellis/scripts/task.py"), `
+import os
+active = os.environ.get("TRELLIS_CONTEXT_ID") == "opaque-key-from-trellis"
+print("Current task: " + (".trellis/tasks/current" if active else "(none)"))
+print("Source: session" if active else "Source: none")
+`);
+  const env = { ...process.env, TRELLIS_CONTEXT_ID: "stale-parent", CODEX_THREAD_ID: "wrong-parent" };
+  for (const platform of ["codex", "claude"]) {
+    assert.equal(readTrellisState(root, { payload: { session_id: "active-hook" }, platform, env }).state, "planning");
+    assert.equal(readTrellisState(root, { payload: { session_id: "other-hook" }, platform, env }).state, "no_task");
+  }
+  assert.equal(env.TRELLIS_CONTEXT_ID, "stale-parent", "lookup must not mutate its caller's environment");
+});
+
+test("hook without a known platform does not misreport missing identity as no_task", () => {
+  const root = projectCopy();
+  const env = { PATH: process.env.PATH };
+  const state = readTrellisState(root, { payload: { session_id: "active-hook" }, env });
+  assert.equal(state.state, null);
+  assert.match(state.error, /platform/);
+});
+
+test("an incompatible Trellis resolver keeps routing but reports state lookup failure", async () => {
+  const root = projectCopy();
+  const context = await composeInjection({
+    root, prompt: "帮我测试 consumer 接口", payload: { session_id: "hook-only" }, platform: "codex",
+    env: { PATH: process.env.PATH, ATLAS_HOME: fs.mkdtempSync(path.join(os.tmpdir(), "atlas-lookup-home-")), ATLAS_EMBED_ENABLED: "0" }
+  });
+  assert.match(context, /\[Atlas task state\] 读取失败/);
+  assert.doesNotMatch(context, /<atlas-actions state="no_task">/);
+  assert.match(context, /consumer-auth-orders\.md/);
+});
+
+test("legacy hook registrations migrate in place without duplicates or unrelated changes", () => {
+  for (const [platform, install, relative] of [
+    ["codex", installCodexHook, ".codex/hooks.json"],
+    ["claude", installClaudeHook, ".claude/settings.json"]
+  ]) {
+    const root = projectCopy();
+    const file = path.join(root, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const original = { model: "keep", hooks: {
+      Stop: [{ hooks: [{ type: "command", command: "other-stop" }] }],
+      UserPromptSubmit: [{ matcher: "keep-matcher", hooks: [
+        { type: "command", command: "atlas hook", timeout: 17 },
+        { type: "command", command: "other-prompt" }
+      ] }]
+    } };
+    fs.writeFileSync(file, JSON.stringify(original));
+    assert.equal(install(root).changed, true);
+    const migrated = JSON.parse(fs.readFileSync(file));
+    const expected = structuredClone(original);
+    expected.hooks.UserPromptSubmit[0].hooks[0].command = `atlas hook --platform ${platform}`;
+    assert.deepEqual(migrated, expected);
+    assert.equal(install(root).changed, false);
+  }
+});
+
+test("default Claude uninstall still removes a legacy registration before sync", () => {
+  const root = projectCopy();
+  const file = path.join(root, ".claude/settings.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ hooks: { UserPromptSubmit: [
+    { hooks: [{ type: "command", command: "atlas hook" }, { type: "command", command: "keep-me" }] }
+  ] } }));
+  assert.equal(uninstallClaudeHook(root).changed, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).hooks.UserPromptSubmit,
+    [{ hooks: [{ type: "command", command: "keep-me" }] }]);
 });
 
 test("parses the three shapes of task.py current --source", () => {
@@ -133,6 +220,7 @@ test("composeInjection puts Atlas's Chinese action list before the knowledge rou
     root,
     prompt: "帮我测试 consumer 接口",
     payload,
+    platform: "codex",
     run: runReturning(ACTIVE),
     env
   });
@@ -151,6 +239,7 @@ test("composeInjection puts Atlas's Chinese action list before the knowledge rou
     root,
     prompt: "帮我测试 consumer 接口",
     payload,
+    platform: "codex",
     run: runReturning("Current task: (none)\nSource: none\n"),
     env
   });
@@ -204,7 +293,8 @@ test("cli install --claude then hook emits the composed injection", () => withCa
   assert.equal(hook.status, 0, hook.stderr);
 
   const context = JSON.parse(hook.stdout).hookSpecificOutput.additionalContext;
-  assert.match(context, /<atlas-actions/);
+  assert.match(context, /\[Atlas task state\] 读取失败/);
+  assert.doesNotMatch(context, /<atlas-actions state="no_task">/);
   assert.match(context, /consumer-auth-orders\.md/);
 
   const doctor = spawnSync(process.execPath, [cli, "doctor", root], { encoding: "utf8" });

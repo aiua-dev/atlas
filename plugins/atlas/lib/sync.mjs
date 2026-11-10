@@ -261,7 +261,7 @@ export function syncTrellis(
           ? [claudeHookStatus, installClaudeHook]
           : [codexHookStatus, installCodexHook];
       const before = status(root);
-      if (before.registered) {
+      if (before.registered && !before.legacyRegistered) {
         hooks.push({ platform, status: "present", file: before.file });
         continue;
       }

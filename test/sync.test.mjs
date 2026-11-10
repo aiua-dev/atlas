@@ -169,7 +169,7 @@ test("sync 自动注册 Claude 钩子，无需用户另跑命令", () => {
 
   const settings = JSON.parse(fs.readFileSync(path.join(root, ".claude", "settings.json"), "utf8"));
   const registrations = settings.hooks.UserPromptSubmit.flatMap((entry) => entry.hooks);
-  assert.ok(registrations.some((hook) => hook.command === "atlas hook"));
+  assert.ok(registrations.some((hook) => hook.command === "atlas hook --platform claude"));
 });
 
 test("重复 sync 不重复注册钩子", () => {
@@ -184,6 +184,23 @@ test("重复 sync 不重复注册钩子", () => {
 
   const settings = JSON.parse(fs.readFileSync(path.join(root, ".claude", "settings.json"), "utf8"));
   assert.equal(settings.hooks.UserPromptSubmit.length, 1, "不应产生第二条注册");
+});
+
+test("sync 清理共存的旧 Atlas 注册，保留新命令与其他 hook", () => {
+  for (const [platform, relative] of [["claude", ".claude/settings.json"], ["codex", ".codex/hooks.json"]]) {
+    const root = makeProject();
+    const file = path.join(root, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [
+      { type: "command", command: "atlas hook" },
+      { type: "command", command: `atlas hook --platform ${platform}` },
+      { type: "command", command: "keep-me" }
+    ] }] } }));
+    syncTrellis(root);
+    const commands = JSON.parse(fs.readFileSync(file)).hooks.UserPromptSubmit.flatMap((entry) => entry.hooks.map((hook) => hook.command));
+    assert.deepEqual(commands, [`atlas hook --platform ${platform}`, "keep-me"]);
+    assert.equal(syncTrellis(root).hooks[0].status, "present");
+  }
 });
 
 test("注册钩子保留 settings.json 里的其它键", () => {

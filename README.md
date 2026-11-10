@@ -100,6 +100,14 @@ Trellis 继续管理任务、阶段和工作证据；`.trellis/spec/` 放实施�
    `test/invariant.test.mjs` 立刻报出来。没有 `.trellis` 的项目不产生这部分。
 2. **知识路由** —— 按相关度排序的路径与章节。
 
+任务读取以 hook 输入里的会话身份为准。Codex 注册命令是 `atlas hook --platform codex`，
+Claude Code 是 `atlas hook --platform claude`；平台由注册入口声明，不从目录或相同的
+`session_id` 字段猜测。Atlas 调用项目内 Trellis 的会话解析器，再以解析结果调用
+`task.py current --source`，不会借用别的窗口的活动任务。身份或解析器不可用时报告
+状态读取失败，不把失败说成“没有任务”；知识路由仍可继续。升级后运行 `atlas sync .`
+会原位更新旧的 `atlas hook` 项目注册，保留其他 hooks 与配置。Codex 插件本身仍需按
+上文的安装及重启流程更新，项目同步不能替代插件重载。
+
 显式路由按配置顺序返回文件与章节；`exclusive: true` 时不追加候选，也不请求嵌入。
 其余查询可使用嵌入语义检索，未配凭据或服务失败时退回确定性的词法检索；
 `atlas context --lexical` 可强制离线路径。相似度与覆盖度提示都不证明事实正确，

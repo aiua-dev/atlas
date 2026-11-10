@@ -192,6 +192,16 @@ Trellis answers “where is this task now?” Atlas answers “what knowledge sh
 this task read, and where do verified findings belong?” Their
 `UserPromptSubmit` hooks run independently and do not depend on execution order.
 
+Hook task lookup uses the incoming session identity. Registrations explicitly run
+`atlas hook --platform codex` or `atlas hook --platform claude`; Atlas does not
+guess the host from the project directories or a shared `session_id` field. The
+project's Trellis resolver normalizes that identity before `task.py current
+--source` reads the task. Missing identity or an incompatible resolver produces a
+visible lookup failure rather than a false `no_task`, while knowledge routing
+continues. After upgrading, `atlas sync .` migrates legacy `atlas hook` project
+registrations in place and preserves unrelated settings. Updating the cached
+Codex plugin still requires its installation and restart procedure.
+
 ## Other installation options
 
 Install directly from the GitHub marketplace:

@@ -56,7 +56,7 @@ Usage:
   atlas route [--root ROOT] --prompt TEXT [--json] [--refresh] [--intent all|current|history]
   atlas focus [--root ROOT] [--json]
   atlas doctor [ROOT] [--json] [--platform codex]
-  atlas hook
+  atlas hook [--platform codex|claude]
 
 The prompt path reads the cached index; run 'atlas index' after maintained
 knowledge changes. Cache files live outside the project workspace.
@@ -416,7 +416,9 @@ async function main() {
     const payload = raw.trim() ? JSON.parse(raw) : {};
     const root = findProjectRoot(payload.cwd || process.cwd());
     if (!root || !payload.prompt) return;
-    const additionalContext = await composeInjection({ root, prompt: payload.prompt, payload });
+    const platform = option("--platform");
+    if (platform && !["codex", "claude"].includes(platform)) throw new Error("hook platform must be codex or claude");
+    const additionalContext = await composeInjection({ root, prompt: payload.prompt, payload, platform });
     if (!additionalContext) return;
     process.stdout.write(JSON.stringify({
       hookSpecificOutput: {

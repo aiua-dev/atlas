@@ -18,6 +18,24 @@ const TASK_STATUS_TO_STATE = {
   in_progress: "in_progress"
 };
 
+// Hook identity comes from stdin, not the AI shell's environment. Trellis owns
+// key normalization; keep task lookup on its public CLI and never guess a task
+// from the number of session files.
+const HOOK_CURRENT = `
+import json, os, runpy, sys
+from pathlib import Path
+script = Path(sys.argv[1])
+payload = json.load(sys.stdin)
+sys.path.insert(0, str(script.parent))
+from common.active_task import resolve_context_key
+key = resolve_context_key(payload, platform=sys.argv[2], allow_environment_context=False)
+if not key:
+    raise RuntimeError("Trellis hook session identity unavailable")
+os.environ["TRELLIS_CONTEXT_ID"] = key
+sys.argv = [str(script), "current", "--source"]
+runpy.run_path(str(script), run_name="__main__")
+`;
+
 export function parseCurrentTaskOutput(stdout) {
   const text = String(stdout ?? "");
   const taskPath = (CURRENT_PATTERN.exec(text)?.[1] ?? "").trim();
@@ -45,17 +63,23 @@ export function runCommand(file, args, options) {
   return result.stdout ?? "";
 }
 
-export function readTrellisState(root, { run = runCommand } = {}) {
+export function readTrellisState(root, { run = runCommand, payload, platform, env = process.env } = {}) {
   const trellisDir = path.join(root, ".trellis");
   const taskScript = path.join(trellisDir, "scripts", "task.py");
   if (!fs.existsSync(taskScript)) return { present: false, state: null };
 
-  const python = process.env.ATLAS_PYTHON || "python3";
-  const options = { cwd: root, timeout: 8000 };
+  const python = env.ATLAS_PYTHON || "python3";
+  const options = { cwd: root, timeout: 8000, env };
 
   let active;
   try {
-    active = parseCurrentTaskOutput(run(python, [taskScript, "current", "--source"], options));
+    if (payload && !platform) throw new Error("hook platform is required for session-scoped lookup");
+    const args = payload
+      ? ["-c", HOOK_CURRENT, taskScript, platform]
+      : [taskScript, "current", "--source"];
+    const output = run(python, args, payload ? { ...options, input: JSON.stringify(payload) } : options);
+    if (payload && !CURRENT_PATTERN.test(output)) throw new Error("Trellis hook session lookup failed");
+    active = parseCurrentTaskOutput(output);
   } catch (error) {
     // Trellis 侧任何失败都不该让 Atlas 的注入失效,但必须让 doctor 能看见。
     return { present: true, state: null, error: `${python} 调用失败: ${error.message}` };

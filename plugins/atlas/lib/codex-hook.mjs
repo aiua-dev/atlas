@@ -13,7 +13,8 @@ import path from "node:path";
 // 那个做法会丢掉 Trellis 在活动任务下的 breadcrumb;现在改为两条并存。
 
 const HOOKS_RELATIVE = path.join(".codex", "hooks.json");
-export const DEFAULT_CODEX_COMMAND = "atlas hook";
+export const DEFAULT_CODEX_COMMAND = "atlas hook --platform codex";
+const LEGACY_COMMAND = "atlas hook";
 const DEFAULT_TIMEOUT = 15;
 
 function readJson(file) {
@@ -36,7 +37,10 @@ export function codexHookStatus(root, { command = DEFAULT_CODEX_COMMAND } = {}) 
     const registered = registrations(readJson(file)).some(
       (hook) => hook?.type === "command" && hook?.command === command
     );
-    return { registered, file };
+    const legacyRegistered = registrations(readJson(file)).some(
+      (hook) => hook?.type === "command" && hook.command === LEGACY_COMMAND
+    );
+    return { registered, legacyRegistered, file };
   } catch (error) {
     return { registered: false, file, error: `hooks.json 不是合法 JSON：${error.message}` };
   }
@@ -50,11 +54,22 @@ export function installCodexHook(root, { command = DEFAULT_CODEX_COMMAND, timeou
   const already = registrations(settings).some(
     (hook) => hook?.type === "command" && hook?.command === command
   );
-  if (already) return { file, command, changed: false };
+  const hasLegacy = command === DEFAULT_CODEX_COMMAND && registrations(settings).some(
+    (hook) => hook?.type === "command" && hook.command === LEGACY_COMMAND
+  );
+  if (already && !hasLegacy) return { file, command, changed: false };
 
   const hooks = settings.hooks ?? {};
-  const entries = Array.isArray(hooks.UserPromptSubmit) ? [...hooks.UserPromptSubmit] : [];
-  entries.push({ hooks: [{ type: "command", command, timeout }] });
+  const entries = Array.isArray(hooks.UserPromptSubmit) ? hooks.UserPromptSubmit.map((entry) => ({
+    ...entry,
+    hooks: (Array.isArray(entry.hooks) ? entry.hooks : []).filter((hook) =>
+      !(already && hasLegacy && hook?.type === "command" && hook.command === LEGACY_COMMAND)).map((hook) =>
+      command === DEFAULT_CODEX_COMMAND && hook?.type === "command" && hook.command === LEGACY_COMMAND
+        ? { ...hook, command } : hook)
+  })).filter((entry) => entry.hooks.length > 0) : [];
+  if (!registrations({ hooks: { UserPromptSubmit: entries } }).some((hook) => hook?.command === command)) {
+    entries.push({ hooks: [{ type: "command", command, timeout }] });
+  }
 
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(
@@ -78,12 +93,13 @@ export function uninstallCodexHook(root, { command = DEFAULT_CODEX_COMMAND } = {
     .map((entry) => ({
       ...entry,
       hooks: (Array.isArray(entry?.hooks) ? entry.hooks : []).filter(
-        (hook) => !(hook?.type === "command" && hook?.command === command)
+        (hook) => !(hook?.type === "command" && (hook.command === command ||
+          (command === DEFAULT_CODEX_COMMAND && hook.command === LEGACY_COMMAND)))
       )
     }))
     .filter((entry) => entry.hooks.length > 0);
 
-  if (kept.length === entries.length) return { file, changed: false };
+  if (JSON.stringify(kept) === JSON.stringify(entries)) return { file, changed: false };
 
   const hooks = { ...settings.hooks };
   if (kept.length > 0) hooks.UserPromptSubmit = kept;
