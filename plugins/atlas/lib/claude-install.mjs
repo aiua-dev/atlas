@@ -1,111 +1,153 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
-// 把 Atlas 的 UserPromptSubmit 钩子注册到项目的 Claude Code 配置里。
-//
-// Claude Code 与 Codex 的差别:Codex 走插件 marketplace(全局),Claude Code 读项目内的
-// .claude/settings.json。所以这里写的是项目文件,幂等,且只动 hooks.UserPromptSubmit,
-// 不碰同一文件里的其它键,也不碰 settings.local.json(那是个人本地配置)。
-
-const SETTINGS_RELATIVE = path.join(".claude", "settings.json");
-export const DEFAULT_COMMAND = "atlas hook --platform claude";
+const DIRECT_COMMAND = "atlas hook --platform claude";
+const GUARDED_COMMAND = `if command -v atlas >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then ${DIRECT_COMMAND}; fi`;
+export const DEFAULT_COMMAND = process.platform === "win32" ? DIRECT_COMMAND : GUARDED_COMMAND;
 const LEGACY_COMMAND = "atlas hook";
-const DEFAULT_TIMEOUT = 15;
+const managedCommands = new Set([LEGACY_COMMAND, DIRECT_COMMAND, GUARDED_COMMAND]);
+const cli = fileURLToPath(new URL("../bin/atlas.mjs", import.meta.url));
+const globalArgs = [cli, "hook", "--platform", "claude", "--global"];
+
+function settingsFile(root, scope) {
+  if (scope === "global") {
+    return path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"), "settings.json");
+  }
+  return path.resolve(root, ".claude", scope === "local" ? "settings.local.json" : "settings.json");
+}
 
 function readSettings(file) {
   if (!fs.existsSync(file)) return {};
   const raw = fs.readFileSync(file, "utf8").trim();
-  if (!raw) return {};
-  return JSON.parse(raw);
+  let value;
+  try { value = raw ? JSON.parse(raw) : {}; }
+  catch { throw new Error(`settings.json 不是合法 JSON：${file}`); }
+  const object = (v) => v && typeof v === "object" && !Array.isArray(v);
+  if (!object(value) || ("hooks" in value && !object(value.hooks)) ||
+      (value.hooks && "UserPromptSubmit" in value.hooks && (!Array.isArray(value.hooks.UserPromptSubmit) ||
+        value.hooks.UserPromptSubmit.some((entry) => !Array.isArray(entry?.hooks))))) {
+    throw new Error(`Claude 钩子配置结构异常：${file}`);
+  }
+  return value;
 }
 
-function commandRegistrations(settings) {
-  const entries = settings?.hooks?.UserPromptSubmit;
-  if (!Array.isArray(entries)) return [];
-  return entries.flatMap((entry) => (Array.isArray(entry?.hooks) ? entry.hooks : []));
+// Only recognize Atlas's own exec form, including a previous npm/Node prefix.
+function globalHook(hook) {
+  return hook?.type === "command" && typeof hook.command === "string" && path.isAbsolute(hook.command) &&
+    /^node(?:\.exe)?$/i.test(path.basename(hook.command)) && Array.isArray(hook.args) &&
+    hook.args.length === globalArgs.length && typeof hook.args[0] === "string" && path.isAbsolute(hook.args[0]) &&
+    hook.args[0].endsWith(path.join("plugins", "atlas", "bin", "atlas.mjs")) &&
+    globalArgs.slice(1).every((arg, index) => hook.args[index + 1] === arg);
 }
 
-export function claudeHookStatus(root, { command = DEFAULT_COMMAND } = {}) {
-  const file = path.join(root, SETTINGS_RELATIVE);
-  if (!fs.existsSync(file)) return { registered: false, file };
+function shellHook(hook, command) {
+  return hook?.type === "command" && hook.args === undefined && hook.command === command;
+}
+
+export function claudeHookStatus(root, { command = DEFAULT_COMMAND, scope = "project" } = {}) {
+  const file = settingsFile(root, scope);
   try {
-    const registered = commandRegistrations(readSettings(file)).some(
-      (hook) => hook?.type === "command" && hook?.command === command
-    );
-    const legacyRegistered = commandRegistrations(readSettings(file)).some(
-      (hook) => hook?.type === "command" && hook.command === LEGACY_COMMAND
-    );
-    return { registered, legacyRegistered, file };
+    const settings = readSettings(file);
+    const hooks = (settings.hooks?.UserPromptSubmit ?? []).flatMap((entry) => entry.hooks);
+    const matches = hooks.filter((hook) => scope === "global" ? globalHook(hook) : shellHook(hook, command));
+    const legacyRegistered = hooks.some((h) => managedCommands.has(h?.command) && shellHook(h, h.command) &&
+      (scope === "global" || h.command !== command));
+    return { file, registered: matches.length > 0, legacyRegistered, duplicate: matches.length > 1,
+      disabled: settings.disableAllHooks === true,
+      ...(scope === "global" && { outdated: matches.some((h) => h.command !== process.execPath || h.args[0] !== cli) }) };
   } catch (error) {
-    return { registered: false, file, error: `settings.json 不是合法 JSON:${error.message}` };
+    return { registered: false, file, error: error.message };
   }
 }
 
-export function installClaudeHook(root, { command = DEFAULT_COMMAND, timeout = DEFAULT_TIMEOUT } = {}) {
-  const resolved = path.resolve(root);
-  const file = path.join(resolved, SETTINGS_RELATIVE);
-  const settings = readSettings(file);
-  const alreadyRegistered = commandRegistrations(settings).some(
-    (hook) => hook?.type === "command" && hook?.command === command
-  );
+export function claudeScopes(root) {
+  return { project: claudeHookStatus(root), local: claudeHookStatus(root, { scope: "local" }),
+    global: claudeHookStatus(root, { scope: "global" }) };
+}
 
-  const hasLegacy = command === DEFAULT_COMMAND && commandRegistrations(settings).some(
-    (hook) => hook?.type === "command" && hook.command === LEGACY_COMMAND
-  );
-  if (alreadyRegistered && !hasLegacy) return { file, command, changed: false };
-
-  const hooks = settings.hooks ?? {};
-  const entries = Array.isArray(hooks.UserPromptSubmit) ? hooks.UserPromptSubmit.map((entry) => ({
-    ...entry,
-    hooks: (Array.isArray(entry.hooks) ? entry.hooks : []).filter((hook) =>
-      !(alreadyRegistered && hasLegacy && hook?.type === "command" && hook.command === LEGACY_COMMAND)).map((hook) =>
-      command === DEFAULT_COMMAND && hook?.type === "command" && hook.command === LEGACY_COMMAND
-        ? { ...hook, command } : hook)
-  })).filter((entry) => entry.hooks.length > 0) : [];
-  if (!commandRegistrations({ hooks: { UserPromptSubmit: entries } }).some((hook) => hook?.command === command)) {
-    entries.push({ hooks: [{ type: "command", command, timeout }] });
+// Check the shell's search path without executing a project-controlled binary.
+// A dangling NVM link, a directory, or a non-executable file cannot handle stdin.
+function executable(name, cwd) {
+  const extensions = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    for (const ext of extensions) {
+      const file = path.resolve(cwd, dir, name + ext);
+      try {
+        fs.accessSync(file, fs.constants.X_OK);
+        if (fs.statSync(file).isFile()) return file;
+      } catch { /* Try the next PATH entry. */ }
+    }
   }
+}
 
+// Yield only to a reachable standard registration. A fallback stays in the
+// offline user hook; never execute project commands or bypass disabled hooks.
+export function skipClaudeHook(root, cwd) {
+  let registered = false;
+  for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
+    for (const scope of ["project", "local"]) {
+      const status = claudeHookStatus(dir, { scope });
+      if (status.disabled || status.error) return true;
+      registered ||= status.registered || status.legacyRegistered;
+    }
+    if (dir === root || dir === path.dirname(dir)) break;
+  }
+  if (!registered) return false;
+  return Boolean(executable("atlas", cwd) && executable("node", cwd));
+}
+
+function save(file, settings) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new Error(`拒绝替换非普通配置文件：${file}`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(
-    file,
-    `${JSON.stringify({ ...settings, hooks: { ...hooks, UserPromptSubmit: entries } }, null, 2)}\n`,
-    "utf8"
-  );
-
-  return { file, command, changed: true };
+  const temp = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, `${JSON.stringify(settings, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    if (stat) fs.chmodSync(temp, stat.mode & 0o777);
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
 }
 
-export function uninstallClaudeHook(root, { command = DEFAULT_COMMAND } = {}) {
-  const resolved = path.resolve(root);
-  const file = path.join(resolved, SETTINGS_RELATIVE);
-  if (!fs.existsSync(file)) return { file, changed: false };
-
+function changeHook(root, { command = DEFAULT_COMMAND, timeout = 15, global = false }, remove) {
+  const file = settingsFile(root, global ? "global" : "project");
   const settings = readSettings(file);
-  const entries = settings?.hooks?.UserPromptSubmit;
-  if (!Array.isArray(entries)) return { file, changed: false };
+  const entries = settings.hooks?.UserPromptSubmit ?? [];
+  const desired = global ? { type: "command", command: process.execPath, args: globalArgs, timeout }
+    : { type: "command", command, timeout };
+  const current = (h) => global ? globalHook(h) : shellHook(h, command);
+  const managed = (h) => current(h) || ((global || command === DEFAULT_COMMAND) &&
+    managedCommands.has(h?.command) && shellHook(h, h.command));
+  const hooks = entries.flatMap((entry) => entry.hooks);
+  const keep = !remove && (hooks.find(current) ?? hooks.find(managed));
+  const next = entries.flatMap((entry) => {
+    const retained = entry.hooks.flatMap((hook) => {
+      if (!managed(hook)) return [hook];
+      if (hook !== keep) return [];
+      return [{ ...hook, command: desired.command, ...(global && { args: globalArgs }) }];
+    });
+    return retained.length || !entry.hooks.length ? [{ ...entry, hooks: retained }] : [];
+  });
+  if (!remove && !keep) next.push({ hooks: [desired] });
+  const changed = JSON.stringify(entries) !== JSON.stringify(next);
+  if (changed) {
+    settings.hooks ??= {};
+    if (next.length) settings.hooks.UserPromptSubmit = next;
+    else delete settings.hooks.UserPromptSubmit;
+    if (!Object.keys(settings.hooks).length) delete settings.hooks;
+    save(file, settings);
+  }
+  return { file, changed, ...(!remove && { command: desired.command, ...(global && { args: globalArgs }) }) };
+}
 
-  const kept = entries
-    .map((entry) => ({
-      ...entry,
-      hooks: (Array.isArray(entry?.hooks) ? entry.hooks : []).filter(
-        (hook) => !(hook?.type === "command" && (hook.command === command ||
-          (command === DEFAULT_COMMAND && hook.command === LEGACY_COMMAND)))
-      )
-    }))
-    .filter((entry) => entry.hooks.length > 0);
+export function installClaudeHook(root, options = {}) {
+  return changeHook(root, options, false);
+}
 
-  const changed = JSON.stringify(kept) !== JSON.stringify(entries);
-  if (!changed) return { file, changed: false };
-
-  const hooks = { ...settings.hooks };
-  if (kept.length > 0) hooks.UserPromptSubmit = kept;
-  else delete hooks.UserPromptSubmit;
-
-  const next = { ...settings };
-  if (Object.keys(hooks).length > 0) next.hooks = hooks;
-  else delete next.hooks;
-
-  fs.writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-  return { file, changed: true };
+export function uninstallClaudeHook(root, options = {}) {
+  return changeHook(root, options, true);
 }

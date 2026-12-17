@@ -22,13 +22,23 @@ const TASK_STATUS_TO_STATE = {
 // key normalization; keep task lookup on its public CLI and never guess a task
 // from the number of session files.
 const HOOK_CURRENT = `
-import json, os, runpy, sys
+import inspect, json, os, runpy, sys
 from pathlib import Path
 script = Path(sys.argv[1])
 payload = json.load(sys.stdin)
 sys.path.insert(0, str(script.parent))
+os.environ.pop("TRELLIS_CONTEXT_ID", None)
 from common.active_task import resolve_context_key
-key = resolve_context_key(payload, platform=sys.argv[2], allow_environment_context=False)
+if "allow_environment_context" in inspect.signature(resolve_context_key).parameters:
+    key = resolve_context_key(payload, platform=sys.argv[2], allow_environment_context=False)
+else:
+    # Older resolvers consult inherited identities when the payload is incomplete.
+    inherited = os.environ.copy()
+    try:
+        os.environ.clear()
+        key = resolve_context_key(payload, platform=sys.argv[2])
+    finally:
+        os.environ.update(inherited)
 if not key:
     raise RuntimeError("Trellis hook session identity unavailable")
 os.environ["TRELLIS_CONTEXT_ID"] = key
@@ -80,6 +90,9 @@ export function readTrellisState(root, { run = runCommand, payload, platform, en
     const output = run(python, args, payload ? { ...options, input: JSON.stringify(payload) } : options);
     if (payload && !CURRENT_PATTERN.test(output)) throw new Error("Trellis hook session lookup failed");
     active = parseCurrentTaskOutput(output);
+    if (payload && /^session-fallback(?::|$)/.test(active.source)) {
+      throw new Error("Trellis returned another session's fallback; active task unverified");
+    }
   } catch (error) {
     // Trellis 侧任何失败都不该让 Atlas 的注入失效,但必须让 doctor 能看见。
     return { present: true, state: null, error: `${python} 调用失败: ${error.message}` };

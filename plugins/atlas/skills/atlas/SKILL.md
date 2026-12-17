@@ -1,6 +1,6 @@
 ---
 name: atlas
-description: Load with `atlas skill`. Route project knowledge before substantial work and reconcile verified findings into canonical sources. Use for distributed docs, knowledge recording, and Atlas/Trellis setup.
+description: Use injected Atlas routes or find project knowledge before substantial work. Reconcile verified findings into canonical sources and manage Atlas/Trellis setup.
 ---
 
 # Atlas
@@ -9,26 +9,25 @@ Treat project knowledge as a routed source-of-truth graph, not a folder to scan
 and not a second task database. Atlas has two modes: **route before work** and
 **reconcile after verification**.
 
-## Load the skill
-
-`atlas skill` prints this installed skill and its absolute source path without
-requiring project configuration. Use `atlas skill --path` when a file reader is
-needed; resolve relative references from that file's directory. This entry point
-avoids reconstructing Codex's versioned plugin cache path. If the CLI is absent
-or predates this command, use the exact skill path supplied by the host, expanding
-any listed root alias without dropping repeated directory names. A failed read
-of a guessed path does not establish that the installation is broken or outdated.
-
 ## Route before work
 
-If the current model input already contains `[Atlas route]` or `[Atlas focus]`,
-this routing step is already complete. Follow the injected paths and ranges directly;
-do not rerun `context`, `route`, or `focus` for the same intent, and do not
-locate this skill again. Never construct a path inside the Codex plugin cache or
-pin a plugin version directory; use the installed `atlas` command for any
-later route operation.
+Check the current input first. For the **same intent**, never repeat `context`,
+`route` or `focus` after a routing result:
 
-1. Run the installed router with the current request; it locates the nearest
+- `[Atlas route]`, `[Atlas route:…]` or `[Atlas focus]`: use the supplied paths
+  and ranges. `unchanged` needs no reread. A new intent outside the restored
+  focus is a separate route, not a reason to query every turn.
+- `[Atlas route:suggestions]`: compare the candidate sources against the object
+  and constraints. These are temporary leads, **not** a new focus or an answer.
+- `[Atlas 本地检索]` or `[Atlas 覆盖度]`: heed the warning even without paths.
+  Verify missing evidence with one focused check; do not repeat the same query.
+
+You already have this skill. Do not run `atlas skill` to reload it. For syntax,
+use `atlas <command> --help`. Only resolve `atlas skill --path` if you actually
+need a relative reference and lack the source path. Never guess plugin cache paths.
+
+1. **Only without a routing result**, run the installed router with the current
+   request; it locates the nearest
    `.atlas/config.json`:
 
    ```bash
@@ -43,19 +42,49 @@ later route operation.
    still fail and require diagnosis; do not hide them with a generic fallback.
 3. Make the returned files and line ranges the first repository-content read.
    Do not precede them with `git status`, directory walks, broad grep, or source
-   scans. Follow at most the returned one-hop relations unless evidence requires
-   broader discovery.
+   scans. For long sections the selected `line` / `endLine` window can start
+   after the heading. Use `match.sectionBM25F.headingPath` for context when
+   `selected` is true; do not substitute an earlier same-named heading. Follow
+   at most the returned one-hop relations unless evidence requires broader discovery.
 4. Treat the route as a discovery hint, not authority. Re-verify facts that may
    have drifted against current code, schema, tests, configuration, or runtime.
-5. If no route is returned, use focused search. Do not compensate by traversing
-   all documentation.
+5. Compare the user's intended action, object and constraints with the source.
+   `match.hints` (co-occurrence or spelling), `match.graph` (citations) and
+   `match.intent` (joint evidence) are hypotheses, not synonyms or proof of a
+   call chain. A joint lead points to a file, not an answer section. Check its
+   `evidence` against the text and use `sources` to verify the cited labels;
+   do not count the lead as independent feedback. If the wording differs or
+   nothing matches, try one focused search using the original wording and a
+   plausible project term or observable behavior. If interpretations still lead
+   to different actions or metrics, ask one focused question before acting.
+   Do not learn a permanent alias from a prompt or your own paraphrase.
+6. Only when project-local feedback is authorized, after checking a real `all`
+   fallback, report a reusable short name with `atlas learn --report miss --alias
+   NAME` (no usable source retrieved) or `--report mismatch` (the returned
+   source concerns a different object or meaning). Choose one per incident.
+   Without a session key add `--event ID`, a short opaque ID reused on retries.
+   Do not duplicate automatic misses for `feedback.trackMissAliases` in local
+   hooks. Do not report mere low confidence, missing indexes, control replies,
+   explicit chains or decision views. Skip reporting and learning for read-only work,
+   uncertain names or sensitive input. `atlas learn --gaps` lists recurring gaps;
+   `localCoverage.repeatedGap` prompts verification, not automatic substitution.
+7. When a fallback succeeds and the project meaning is unambiguous, use
+   `atlas learn --alias NAME --term TERM --owner PATH:LINE` under the same authorization.
+   Read that line first; TERM must occur there. For an independently verified
+   second source add `--evidence OTHER_PATH:LINE` using the same owner line.
+   Do not count duplicate prose, the previous hint, a search hit alone or a
+   guessed paraphrase as confirmation. Never store secrets, personal identifiers
+   or full prompts. Skip learning on uncertain meaning, read-only work, or an
+   unconfigured project. Do not edit sources to make them match. `match.learning`
+   is only a retrieval lead: verify it against the current task and source.
 
 The `UserPromptSubmit` hook performs the same lookup when a project opts in.
 It injects paths, roles, line ranges, and reasons—not document contents. Atlas
 keeps a session-scoped active route graph outside the repository. The hook
 restores the current branch instead of semantically searching each latest
-sentence, so acknowledgements, refusals, and clarifications cannot replace
-useful context.
+sentence, so ordinary acknowledgements and refusals cannot replace useful
+context. Explicit corrections are routed locally before any old focus is
+restored; see the routing rule below.
 
 Before executing a non-trivial operation that the active nodes do not cover,
 derive one concise intent from the full conversation and run:
@@ -64,11 +93,16 @@ derive one concise intent from the full conversation and run:
 atlas route --root . --prompt "<complete current execution intent>"
 ```
 
-Do not call `route` for conversational control replies. The command returns
-only newly added nodes when expanding the current branch, creates a preserved
-branch for a disjoint domain, and reactivates an existing branch when returning
-to it. Use `atlas focus --root .` only when the active branch needs to be
-inspected explicitly. `atlas context` remains the stateless lookup.
+Do not call `route` for conversational control replies. Explicit corrections such
+as “I mean ...”, “not A but B”, “instead of ...”, or “go back to ...” are different:
+the hook routes the correction locally before restoring an old focus. A strong
+match may switch or expand a branch; partial, ambiguous, and missing results stay
+temporary and leave the old focus unchanged. A new noun alone is not enough to
+switch topics. The command returns only newly added nodes when expanding the
+current branch, creates a preserved branch for a disjoint domain, and reactivates
+an existing branch when returning to it. Use `atlas focus --root .` only when the
+active branch needs to be inspected explicitly. `atlas context` remains the
+stateless lookup.
 
 When the complete task specifically asks for a current decision or historical
 trade-offs, use `context` or `route` with `--intent current` or `--intent history`.
@@ -227,28 +261,51 @@ Hook registration appends rather than replaces: the Trellis hook stays, Atlas
 adds a second one. They do different jobs — Trellis injects workflow state,
 Atlas injects knowledge routes.
 
-Prompt lookup only reads the cache and never starts a repository scan. An
-explicit `atlas index` scans only configured knowledge sources and only
-rereads changed files. Run it after changing maintained knowledge or route
-configuration.
+The hook checks metadata and incrementally refreshes a compatible index when
+sources change. A new worktree linking the owner's `.atlas` and all indexed
+sources can reuse a verified snapshot, never the owner's sessions or learning.
+Otherwise the hook does not build a missing or incompatible index. Run `atlas
+index .` after setup, upgrades, configuration changes or a failed refresh.
+Default `context` and `route` can build the index. `focus` and `context --lexical`
+use the last snapshot; add `--refresh` to `context` to incorporate edits.
+When a restored section changes, reread its new range. Do not reuse lost nodes.
 
-The prompt hook injects three parts: Atlas's Chinese action list for the current
-Trellis state, the coverage verdict, then the knowledge route.
+For Codex in Kettu, use the host's Codex executable and `CODEX_HOME`, not Claude
+settings or a separate desktop app. `atlas doctor . --codex-hooks --json` checks
+a fresh app-server, not the running session. Review registration, cache drift,
+duplicates and trust separately. Only the user decides trust. With authorization,
+`atlas install` refreshes the same local source in place. Verify a single route
+and follow-up focus in the actual host after it reloads the plugin.
+
+For Kettu with Claude user settings or Claude Code, `atlas install --claude
+--global` registers a local-only user hook. It requires a compatible project index,
+never executes project scripts, ignores embedding opt-in and yields to standard
+project/local hooks reachable on PATH. Disabled or invalid settings suppress
+fallback. If `atlas` is missing after a Node switch, check `~/.local/bin/atlas`
+once; do not search every Node prefix or install tools without authorization.
+`sync` reuses the user hook. Use `atlas install --claude .` in a trusted
+project to enable task lookup or migrate legacy `atlas hook`. Do not run the
+Codex installer for Claude. Check `atlas doctor . --json` → `claudeScopes`, then
+verify one route and follow-up focus in a new session. Registration alone is not
+runtime evidence. `atlas uninstall-claude --global` removes the user hook.
+
+The project hook can prepend Atlas's Chinese action list for the current Trellis
+state to the coverage verdict and knowledge route.
 
 Explicit routes preserve the configured reading order and sections. Exclusive
-routes bypass embeddings; otherwise semantic retrieval can fill remaining slots.
-Literal matching remains the offline fallback. The returned list is a reading
+routes bypass embeddings. `context` and prompt hooks default to local matching;
+saved credentials alone do not enable network calls. With `ATLAS_EMBED_ENABLED=1`
+and credentials, semantic retrieval can fill remaining slots. Do not enable it
+on the user's behalf. `route` stays local. The returned list is a reading
 order, not an answer. Follow-up hooks restore the delivered branch without
 querying embeddings for the latest sentence.
 
-**Read the coverage verdict before trusting the candidates.** When it says
-`未覆盖` the knowledge base very likely has nothing on the topic — say so and
-turn to code, runtime state, or the user instead of treating the candidates as
-evidence. When it says `弱` the candidates may be only partly relevant; verify
-before relying on them.
-
-No coverage line may mean an explicit route, lexical fallback, restored focus,
-or a semantic score above the threshold. Its absence is not evidence of coverage.
+**Read the coverage verdict before trusting the candidates.** Local evidence
+(`localCoverage`) and optional semantic similarity (`coverage`) are different.
+Partial, weak, ambiguous or missing hits are not a negative answer. Use one
+focused search or check current code to verify the missing object or condition.
+If the index itself is missing, refresh it first. Ask only if ambiguity still
+changes the action. Neither a strong match nor a missing warning proves coverage.
 
 ## Audit and detailed patterns
 

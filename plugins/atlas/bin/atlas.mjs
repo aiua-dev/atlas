@@ -4,13 +4,16 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
+import { parseArgs } from "node:util";
 import { installCodexPlugin, packageRootFrom } from "../lib/codex-install.mjs";
 import {
-  DEFAULT_COMMAND,
-  claudeHookStatus,
+  claudeScopes,
+  skipClaudeHook,
   installClaudeHook,
   uninstallClaudeHook
 } from "../lib/claude-install.mjs";
+import { resolveEmbeddingConfig } from "../lib/embed-config.mjs";
+import { localNotice } from "../lib/coverage.mjs";
 import { composeInjection } from "../lib/inject.mjs";
 import { readTrellisState } from "../lib/trellis.mjs";
 import { bootstrapProject, ensureAtlas, hasAtlas, hasTrellis } from "../lib/bootstrap.mjs";
@@ -22,6 +25,7 @@ import {
   formatContext,
   initProject,
   knowledgeSources,
+  learn,
   queryContext,
   queryContextWithEmbedding,
   updateSessionRoute
@@ -31,42 +35,57 @@ import { recordClaim, formatRecordResult } from "../lib/record.mjs";
 import { recordDecision, validateDecisionIntent } from "../lib/decisions.mjs";
 import { inspectTrellisPlatform } from "../lib/trellis-platform.mjs";
 
-function usage(exitCode = 0) {
-  const stream = exitCode === 0 ? process.stdout : process.stderr;
-  stream.write(`Atlas
-
-Usage:
-  atlas skill [--path]                       读取随 CLI 安装的技能；--path 只输出真实路径
+const commands = `  atlas skill [--path]                       读取随 CLI 安装的技能；--path 只输出真实路径
   atlas install [--json]                     注册 Codex 插件(全局)
+  atlas install-codex [--json]               同 atlas install，仅适用于 Codex
   atlas install --claude [ROOT] [--command C] 把钩子注册到项目的 Claude Code 配置
-  atlas uninstall-claude [ROOT]              从项目配置移除 Atlas 钩子
+  atlas install --claude --global            注册用户级 Claude 钩子（离线）
+  atlas uninstall-claude [ROOT | --global]   从项目或用户配置移除 Atlas 钩子
   atlas init [ROOT] [--trellis]
   atlas sync [ROOT] [--dry-run] [--json]     修正 Trellis 的知识层与注入层
   atlas bootstrap [ROOT] [--platform P] [--user NAME] [--json]
                                              补齐 Atlas 与 Trellis 的初始化
-  atlas record --claim TEXT [--owner PATH] [--title T] [--platform P]
+  atlas record [--root ROOT] --claim TEXT [--owner PATH] [--title T] [--date DATE] [--json]
                                              把一条项目事实落进维护中的真源；
                                              缺配置时自动初始化 Atlas（不创建 Trellis）
-  atlas record --decision-file JSON --owner PATH [--expect HASH] [--dry-run] [--json]
+  atlas record [--root ROOT] --decision-file JSON --owner PATH [--expect HASH] [--dry-run] [--json]
                                              将决策归并到已索引真源；JSON 可用 - 从 stdin 读取
                           [--supersede ID]    同一 topic 下原子取代旧决定，--expect 为旧决定指纹
   atlas index [ROOT]
+  atlas learn [--root ROOT] --alias NAME --term TERM --owner PATH:LINE [--evidence PATH:LINE] [--dry-run]
+                                             核实后记录项目内检索线索，不改真源
+  atlas learn [--root ROOT] --report miss|mismatch --alias NAME [--event ID] [--dry-run]
+                                             报告未召回或口径不符；无会话时必须提供去重 ID
+  atlas learn [--root ROOT] --list | --gaps | --forget --alias NAME [--dry-run]
   atlas context [--root ROOT] --prompt TEXT [--optional] [--json] [--refresh] [--lexical] [--intent all|current|history]
                                              --optional 将缺少项目配置作为正常状态返回
   atlas route [--root ROOT] --prompt TEXT [--json] [--refresh] [--intent all|current|history]
   atlas focus [--root ROOT] [--json]
   atlas doctor [ROOT] [--json] [--platform codex]
-  atlas hook [--platform codex|claude]
+  atlas doctor [ROOT] --codex-hooks [--json] 核对 Codex 注册、信任和插件缓存，不发送会话请求
+  atlas hook [--platform codex|claude]        从 stdin 读取 UserPromptSubmit JSON
+  atlas hook --platform claude --global       用户级离线知识路由
+  atlas version`;
 
-The prompt path reads the cached index; run 'atlas index' after maintained
-knowledge changes. Cache files live outside the project workspace.
-`);
-  process.exit(exitCode);
+function usage(exitCode = 0, name) {
+  const entries = commands.split(/\n(?=  atlas )/).filter(line => !name || line.trimStart().split(/\s+/)[1] === name);
+  if (!entries.length) throw new Error(`未知命令：${name}，请运行 atlas --help`);
+  const stream = exitCode === 0 ? process.stdout : process.stderr;
+  stream.write(`Atlas\n\nUsage:\n${entries.join("\n")}\n`);
+  if (!name) stream.write("\n查看单个命令：atlas <command> --help 或 atlas help <command>。\n");
+  if (["context", "route", "record"].includes(name)) stream.write(`如需将 --help 或 -h 作为正文，使用 ${name === "record" ? "--claim" : "--prompt"}=--help。\n`);
+  if (name === "record") stream.write('示例：atlas record --claim "已核实的事实" --owner docs/reference.md\n普通 --claim 不支持 --dry-run。\n');
+  if (name === "route") stream.write('示例：atlas route --prompt "当前完整意图"\n多解时只列临时线索，不改变焦点。\n');
+  if (!name || name === "index") stream.write("首次接入或修改配置后运行 atlas index .；缓存位于项目目录之外。\n");
+  process.exitCode = exitCode;
 }
 
 function option(name) {
   const index = process.argv.indexOf(name);
-  return index >= 0 ? process.argv[index + 1] : undefined;
+  if (index >= 0) return process.argv[index + 1];
+  if (name === "--prompt" || name === "--claim") {
+    return process.argv.slice(3).find(arg => arg.startsWith(`${name}=`))?.slice(name.length + 1);
+  }
 }
 
 // Codex only caches plugins/atlas; runtime metadata must stay inside that boundary.
@@ -121,8 +140,16 @@ function indexMessage(result) {
 
 async function main() {
   const command = process.argv[2];
-  if (!command || ["-h", "--help", "help"].includes(command)) usage(0);
-  if (["-v", "--version", "version"].includes(command)) {
+  const help = ["-h", "--help", "help"];
+  const versions = ["-v", "--version", "version"];
+  const version = versions.includes(command);
+  if (!command || help.includes(command)) {
+    const topic = process.argv[3];
+    return usage(0, help.includes(topic) ? undefined : versions.includes(topic) ? "version" : topic);
+  }
+  // Standalone help flags always win, including on commands that would write.
+  if (process.argv.slice(3).some(arg => arg === "-h" || arg === "--help")) return usage(0, version ? "version" : command);
+  if (version) {
     process.stdout.write(`${packageVersion}\n`);
     return;
   }
@@ -135,25 +162,26 @@ async function main() {
     return;
   }
 
-  if (command === "uninstall-claude") {
-    const root = resolveRoot(positional());
-    const result = uninstallClaudeHook(root, { command: option("--command") ?? DEFAULT_COMMAND });
-    process.stdout.write(
-      result.changed ? `已移除 Atlas 钩子：${result.file}\n` : `未找到已注册的 Atlas 钩子：${result.file}\n`
-    );
-    return;
-  }
-
-  if (["install", "install-codex"].includes(command)) {
-    if (process.argv.includes("--claude")) {
-      const root = resolveRoot(positional());
-      const hookCommand = option("--command") ?? DEFAULT_COMMAND;
-      const result = installClaudeHook(root, { command: hookCommand });
-      process.stdout.write([
+  if (["install", "install-codex", "uninstall-claude"].includes(command)) {
+    const { values, positionals } = parseArgs({ args: process.argv.slice(3), allowPositionals: true, options: {
+      claude: { type: "boolean" }, global: { type: "boolean" }, command: { type: "string" }, json: { type: "boolean" }
+    } });
+    const remove = command === "uninstall-claude";
+    if ((command === "install-codex" && values.claude) || (remove && values.claude) ||
+        (!remove && !values.claude && (values.global || values.command !== undefined || positionals.length)) ||
+        (values.global && (positionals.length || values.command !== undefined)) || positionals.length > 1 ||
+        positionals[0] === "" || values.command?.trim() === "") {
+      throw new Error("请使用 atlas install --claude --global 或 atlas uninstall-claude --global；全局模式不接受 ROOT 或 --command。");
+    }
+    if (remove || values.claude) {
+      const root = values.global ? undefined : resolveRoot(positionals[0]);
+      const result = (remove ? uninstallClaudeHook : installClaudeHook)(root, values);
+      if (values.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      else if (remove) process.stdout.write(result.changed ? `已移除 Atlas 钩子：${result.file}\n` : `未找到已注册的 Atlas 钩子：${result.file}\n`);
+      else process.stdout.write([
         result.changed ? `已注册 Claude Code 钩子：${result.file}` : `钩子已存在，未改动：${result.file}`,
-        `command: ${result.command}`,
-        `timeout: 15s`,
-        "重开一个 Claude Code 会话即可生效（钩子按会话加载）。"
+        `command: ${[result.command, ...(result.args ?? [])].join(" ")}`,
+        "请在新会话确认 UserPromptSubmit 实际注入；注册不等于宿主已加载。"
       ].join("\n") + "\n");
       return;
     }
@@ -174,8 +202,8 @@ async function main() {
         `Codex plugin installed: ${result.plugin}`,
         `marketplace source: ${result.packageRoot}`,
         `legacy standalone skill: ${result.legacyDisabled ? "disabled" : "not present"}`,
-        "必须完全退出并重新打开 Codex Desktop，使运行中的 app-server 重新加载插件 hooks；只新建任务不等于重启。",
-        "重启后请在 Codex 的 /hooks 页面确认一次 Atlas hook 信任。"
+        "请在目标项目运行 atlas doctor . --codex-hooks，并由用户在 Codex 中核对来源和信任状态。",
+        "让实际宿主的 Codex app-server 重载插件，再验证新会话注入。Kettu 使用自己的进程，重启独立 Codex Desktop 无效。"
       ].join("\n") + "\n");
     }
     return;
@@ -300,6 +328,20 @@ async function main() {
     return;
   }
 
+  if (command === "learn") {
+    const string = { type: "string" }, flag = { type: "boolean" };
+    const { values, tokens } = parseArgs({ args: process.argv.slice(3), tokens: true, options: {
+      root: string, alias: string, term: string, owner: string, evidence: string,
+      report: string, event: string, gaps: flag, list: flag, forget: flag, "dry-run": flag, json: flag
+    } });
+    if (tokens.length !== Object.keys(values).length || values.root === "") {
+      throw new Error("learn 选项重复或项目路径为空");
+    }
+    const result = learn(resolveRoot(values.root), { ...values, dryRun: Boolean(values["dry-run"]) });
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+
   if (command === "index") {
     const root = resolveRoot(positional());
     const { index, cachePath } = buildIndex(root);
@@ -331,12 +373,13 @@ async function main() {
       }
     }
     const refresh = process.argv.includes("--refresh");
-    // 默认走混合检索（词法 + 嵌入语义）；未配嵌入凭据或调用失败时自动降级为词法。
-    // --lexical 强制纯词法，用于离线环境或需要与历史结果对照时。
-    const forceLexical = process.argv.includes("--lexical");
-    const context = forceLexical
-      ? queryContext({ projectRoot: root, prompt, forceRefresh: refresh, cacheOnly: !refresh, decisionIntent })
-      : await queryContextWithEmbedding({ projectRoot: root, prompt, forceRefresh: refresh, decisionIntent });
+    // --lexical 保留只读缓存语义；日常本地查询可在缺失时建立索引。
+    const cacheOnly = process.argv.includes("--lexical") && !refresh;
+    const options = { projectRoot: root, prompt, forceRefresh: refresh, decisionIntent };
+    const useEmbedding = !process.argv.includes("--lexical") && resolveEmbeddingConfig(options).optedIn;
+    const context = useEmbedding
+      ? await queryContextWithEmbedding(options)
+      : queryContext({ ...options, cacheOnly });
     process.stdout.write(
       process.argv.includes("--json") ? `${JSON.stringify(context, null, 2)}\n` : `${formatContext(context)}\n`
     );
@@ -357,10 +400,10 @@ async function main() {
     });
     if (process.argv.includes("--json")) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    } else if (result.context) {
-      process.stdout.write(`${formatContext(result.context)}\n`);
+    } else if (result.context || result.suggestions) {
+      process.stdout.write(`${formatContext(result.context ?? result.suggestions)}\n`);
     } else {
-      process.stdout.write("[Atlas route] no-match；保持当前活动分支，不覆盖已有知识节点。\n");
+      process.stdout.write(`[Atlas route] no-match；保持当前活动分支，不覆盖已有知识节点。${localNotice(result.localCoverage)}\n`);
     }
     return;
   }
@@ -376,19 +419,40 @@ async function main() {
     return;
   }
 
+  if (command === "doctor" && process.argv.includes("--codex-hooks")) {
+    const { positionals, values } = parseArgs({ args: process.argv.slice(3), allowPositionals: true,
+      options: { "codex-hooks": { type: "boolean" }, json: { type: "boolean" } } });
+    if (positionals.length > 1 || !values["codex-hooks"]) throw new Error("用法：atlas doctor [ROOT] --codex-hooks [--json]");
+    const root = fs.realpathSync(positionals[0] ?? process.cwd());
+    if (!fs.statSync(root).isDirectory()) throw new Error("ROOT 必须是目录");
+    const { inspectCodexHooks } = await import("../lib/codex-diagnostics.mjs");
+    const report = await inspectCodexHooks(root);
+    if (values.json) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    else process.stdout.write([
+      `Codex hooks: ${report.ready ? "ok" : "需要检查"}（独立 app-server，非运行中的宿主会话）`,
+      ...report.hooks.map((h) => `${h.source}: enabled=${h.enabled} trust=${h.trust}` +
+        (h.cache ? ` cache=${h.cache.status}` : "")), ...report.issues
+    ].join("\n") + "\n");
+    if (!report.ready) process.exitCode = 1;
+    return;
+  }
+
   if (command === "doctor") {
     const root = resolveRoot(positional());
     const platform = option("--platform");
     if (platform && platform !== "codex") throw new Error("doctor --platform 目前只支持 codex。");
     const result = diagnose(root);
     if (platform) result.trellisPlatform = inspectTrellisPlatform(root, platform);
-    const claude = claudeHookStatus(root);
+    const scopes = claudeScopes(root);
+    const claude = scopes.project;
+    const summary = (s) => [s.error || (s.registered ? "已注册" : s.legacyRegistered ? "旧注册" : "未注册"),
+      s.disabled && "已禁用", s.outdated && "路径已变，请重装", s.duplicate && "重复注册"].filter(Boolean).join("，");
     const trellisState = readTrellisState(root);
     const trellisLine = !trellisState.present
       ? "未检测到 .trellis"
       : (trellisState.state ?? `读取失败：${trellisState.error ?? "未知原因"}`);
     if (process.argv.includes("--json")) {
-      process.stdout.write(`${JSON.stringify({ ...result, claudeHook: claude, trellisState }, null, 2)}\n`);
+      process.stdout.write(`${JSON.stringify({ ...result, claudeHook: claude, claudeScopes: scopes, trellisState }, null, 2)}\n`);
     } else {
       process.stdout.write([
         `Atlas root: ${result.root}`,
@@ -402,7 +466,7 @@ async function main() {
           ...result.trellisPlatform.missing.map((file) => `缺失：${file}`),
           ...result.trellisPlatform.issues
         ] : []),
-        `Claude Code 钩子: ${claude.registered ? "已注册" : `未注册；运行 atlas install --claude ${root}`}`,
+        `Claude Code 钩子: ${summary(claude)}（项目）；本地 ${summary(scopes.local)}；全局 ${summary(scopes.global)}（宿主加载需另验）`,
         `project hook: ${result.projectHook ?? "none"}`,
         result.hookContract
       ].join("\n") + "\n");
@@ -418,7 +482,11 @@ async function main() {
     if (!root || !payload.prompt) return;
     const platform = option("--platform");
     if (platform && !["codex", "claude"].includes(platform)) throw new Error("hook platform must be codex or claude");
-    const additionalContext = await composeInjection({ root, prompt: payload.prompt, payload, platform });
+    const global = process.argv.includes("--global");
+    if (global && platform !== "claude") throw new Error("全局钩子需要 --platform claude");
+    if (global && payload.hook_event_name && payload.hook_event_name !== "UserPromptSubmit") return;
+    if (global && skipClaudeHook(root, payload.cwd || process.cwd())) return;
+    const additionalContext = await composeInjection({ root, prompt: payload.prompt, payload, platform, global });
     if (!additionalContext) return;
     process.stdout.write(JSON.stringify({
       hookSpecificOutput: {

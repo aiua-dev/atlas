@@ -213,8 +213,7 @@ test("显式 route 更新同一决策时返回 refreshed，而非误报 unchange
   const options = { projectRoot: root, prompt: "explicit", payload: { session_id: "route-refresh" } };
   updateSessionRoute(options);
   write(rejected, { expect: first.fingerprint });
-  buildIndex(root);
-  const updated = updateSessionRoute(options);
+  const updated = updateSessionRoute(options); // route 自行发现变化，无需手动重建。
   assert.equal(updated.status, "refreshed");
   assert.equal(updated.context.results[0].decisions[0].status, "rejected");
 });

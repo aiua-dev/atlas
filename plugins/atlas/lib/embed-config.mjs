@@ -88,7 +88,7 @@ function pick(sources, keyNames) {
  * @param {object} options
  * @param {string} [options.projectRoot] 项目根，用于读取项目级 .env.local
  * @param {NodeJS.ProcessEnv} [options.env] 环境变量来源
- * @returns {{enabled:boolean, apiKey:string, endpoint:string, model:string, dimensions:number,
+ * @returns {{enabled:boolean, optedIn:boolean, apiKey:string, endpoint:string, model:string, dimensions:number,
  *            timeoutMs:number, source:string, reason:string|null}}
  */
 export function resolveEmbeddingConfig({ projectRoot, env = process.env } = {}) {
@@ -117,13 +117,11 @@ export function resolveEmbeddingConfig({ projectRoot, env = process.env } = {}) 
   const timeoutMs = Number(pick(sources, ENV_KEYS.timeoutMs) ?? BUILTIN.timeoutMs);
 
   const explicit = pick(sources.slice(0, 3), ENV_KEYS.enabled);
-  const enabled =
-    explicit !== undefined ? /^(1|true|yes|on)$/i.test(explicit) : apiKey.length > 0;
-
-  let reason = null;
-  if (!enabled) {
-    reason = explicit !== undefined ? "配置显式关闭" : "未提供嵌入凭据";
-  }
+  // 只有显式开启才允许日常 CLI 和 hook 联网。直接调用 WithEmbedding 的
+  // 调用方（如混合评测）已经主动选择嵌入，但仍须尊重显式关闭。
+  const optedIn = /^(1|true|yes|on)$/i.test(explicit ?? "");
+  const enabled = apiKey.length > 0 && (explicit === undefined || optedIn);
+  const reason = enabled ? null : explicit !== undefined && !optedIn ? "配置显式关闭" : "未提供嵌入凭据";
 
   // 记录凭据来源，便于排查「为什么生效/没生效」。
   let source = "none";
@@ -132,7 +130,7 @@ export function resolveEmbeddingConfig({ projectRoot, env = process.env } = {}) 
   else if (userEnv.has("EMBED_API_KEY")) source = "user";
   else if (userEnv.has("ATLAS_EMBED_API_KEY")) source = "user";
 
-  return { enabled, apiKey, endpoint, model, dimensions, timeoutMs, source, reason };
+  return { enabled, optedIn, apiKey, endpoint, model, dimensions, timeoutMs, source, reason };
 }
 
 export function embeddingPaths(env = process.env) {

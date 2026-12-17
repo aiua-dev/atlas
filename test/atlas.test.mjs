@@ -68,7 +68,7 @@ test("explicit intent route returns canonical auth, topology, and OpenAPI in ord
   // 契约:检索只做字面匹配,所以必须说明这条限制并允许一次聚焦搜索,
   // 而不是像旧版那样禁止 rg/find —— 词法层无法判断自己是否因为措辞不同而整体偏了。
   // 提示必须声明检索的能力边界，避免模型把候选当作确定答案。
-  assert.match(formatted, /融合了人工配置的显式路由、语义相似度与词面匹配/);
+  assert.match(formatted, /按显式读取链返回，未请求嵌入/);
   assert.match(formatted, /明显不符/);
   assert.match(formatted, /聚焦搜索/);
   assert.match(formatted, /不要探测插件缓存或 Atlas skill 的版本路径/);
@@ -121,6 +121,38 @@ test("hook restores active focus for arbitrary follow-up wording without rerouti
   }
 }));
 
+test("explicit clarifications route before restoring an old focus", () => withCache(() => {
+  const root = projectCopy();
+  buildIndex(root);
+  const payload = { session_id: "session-clarification-test" };
+  const first = queryHookContext({ projectRoot: root, prompt: "帮我测试 consumer 接口", payload, env: {} });
+  const clarified = queryHookContext({ projectRoot: root, prompt: "我指的是 consumer 接口", payload, env: {} });
+  assert.equal(first.routeState.mode, "created");
+  assert.notEqual(clarified?.routeState?.mode, "focus");
+  assert.deepEqual(currentSessionFocus({ projectRoot: root, payload, env: {} }).results, first.results);
+
+  const secondPayload = { session_id: "session-clarification-branch" };
+  const second = queryHookContext({ projectRoot: root, prompt: "帮我测试 consumer 接口", payload: secondPayload, env: {} });
+  const switched = queryHookContext({
+    projectRoot: root,
+    prompt: "我指的是 implementation constraint",
+    payload: secondPayload,
+    env: {}
+  });
+  assert.equal(second.routeState.mode, "created");
+  assert.equal(switched?.routeState?.mode, "suggestions");
+  assert.deepEqual(currentSessionFocus({ projectRoot: root, payload: secondPayload, env: {} }).results, second.results);
+
+  const unresolved = queryHookContext({
+    projectRoot: root,
+    prompt: "我指的是一个完全没有记录的主题",
+    payload,
+    env: {}
+  });
+  assert.notEqual(unresolved?.routeState?.mode, "focus");
+  assert.deepEqual(currentSessionFocus({ projectRoot: root, payload, env: {} }).results, first.results);
+}));
+
 test("long sessions expand, branch, and reactivate routes without losing old nodes", () => withCache(() => {
   const root = projectCopy();
   buildIndex(root);
@@ -159,7 +191,7 @@ test("hook session identity accepts Codex thread environment without storing raw
 test("route and focus CLI commands share the Codex session graph", () => withCache(() => {
   const root = projectCopy();
   buildIndex(root);
-  const env = { ...process.env, CODEX_SESSION_ID: "atlas-cli-route-session" };
+  const env = { ...process.env, CLAUDE_CODE_SESSION_ID: undefined, CODEX_SESSION_ID: "atlas-cli-route-session" };
   const routed = spawnSync(process.execPath, [
     cli, "route", "--root", root, "--prompt", "帮我测试 consumer 接口", "--json"
   ], { encoding: "utf8", env });
@@ -224,7 +256,7 @@ test("hook is silent without opt-in and emits valid bounded context with config"
   assert.equal(silent.stdout, "");
 
   const root = projectCopy();
-  const hookEnv = { ...process.env, CODEX_SESSION_ID: "atlas-hook-test" };
+  const hookEnv = { ...process.env, CLAUDE_CODE_SESSION_ID: undefined, CODEX_SESSION_ID: "atlas-hook-test" };
   const routed = spawnSync(process.execPath, [cli, "hook"], {
     input: JSON.stringify({ cwd: root, prompt: "帮我测试 consumer 接口" }),
     encoding: "utf8",
@@ -234,7 +266,7 @@ test("hook is silent without opt-in and emits valid bounded context with config"
   const payload = JSON.parse(routed.stdout);
   assert.equal(payload.hookSpecificOutput.hookEventName, "UserPromptSubmit");
   assert.match(payload.hookSpecificOutput.additionalContext, /consumer-auth-orders\.md/);
-  assert.match(payload.hookSpecificOutput.additionalContext, /融合了人工配置的显式路由、语义相似度与词面匹配/);
+  assert.match(payload.hookSpecificOutput.additionalContext, /按显式读取链返回，未请求嵌入/);
   assert.ok(payload.hookSpecificOutput.additionalContext.length < 4000);
 
   const followUp = spawnSync(process.execPath, [cli, "hook"], {
@@ -261,6 +293,8 @@ test("npm-bundled install command registers the bundled Codex plugin", () => {
   const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-codex-home-"));
   const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-codex-bin-"));
   const log = path.join(fakeBin, "calls.log");
+  const installedPath = path.join(codexHome, "plugin");
+  fs.cpSync(path.join(repository, "plugins/atlas"), installedPath, { recursive: true });
   const fakeCodex = path.join(fakeBin, "codex");
   fs.mkdirSync(path.join(codexHome, "skills", "atlas"), { recursive: true });
   fs.writeFileSync(path.join(codexHome, "skills", "atlas", "SKILL.md"), "---\nname: atlas\n---\n");
@@ -269,8 +303,10 @@ test("npm-bundled install command registers the bundled Codex plugin", () => {
 printf '%s\\n' "$*" >> "$ATLAS_TEST_LOG"
 case "$*" in
   "plugin list") printf '%s\\n' 'atlas@atlas  installed, enabled' ;;
+  "plugin marketplace list --json") exit 1 ;;
   "plugin marketplace list") printf '%s\\n' 'atlas  /old/source' ;;
-  "--version") printf '%s\\n' 'codex-cli test' ;;
+  "plugin add atlas@atlas --json") printf '%s\\n' '${JSON.stringify({ pluginId: "atlas@atlas", installedPath })}' ;;
+  "plugin add --help") printf '%s\\n' '  --json' ;;
 esac
 `, { mode: 0o755 });
 

@@ -98,6 +98,31 @@ print("Source: session" if active else "Source: none")
   assert.equal(env.TRELLIS_CONTEXT_ID, "stale-parent", "lookup must not mutate its caller's environment");
 });
 
+test("older Trellis signatures never borrow environment identity or a single-session fallback", { skip: !hasPython() }, (t) => {
+  const root = projectCopy();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const common = path.join(root, ".trellis/scripts/common");
+  fs.mkdirSync(common, { recursive: true });
+  fs.writeFileSync(path.join(common, "__init__.py"), "");
+  fs.writeFileSync(path.join(common, "active_task.py"), `
+import os
+def resolve_context_key(payload, platform=None):
+    assert platform == "claude"
+    return os.getenv("TRELLIS_CONTEXT_ID") or payload.get("session_id") or os.getenv("CLAUDE_CODE_SESSION_ID")
+`);
+  fs.writeFileSync(path.join(root, ".trellis/scripts/task.py"), `
+import os
+key = os.environ["TRELLIS_CONTEXT_ID"]
+print("Current task: .trellis/tasks/current")
+print("Source: session:own" if key == "own" else "Source: session-fallback:other")
+`);
+  const env = { ...process.env, TRELLIS_CONTEXT_ID: "own", CLAUDE_CODE_SESSION_ID: "own" };
+  const lookup = (payload) => readTrellisState(root, { payload, platform: "claude", env });
+  assert.equal(lookup({ session_id: "own" }).state, "planning");
+  assert.match(lookup({ session_id: "new" }).error, /fallback/);
+  assert.match(lookup({}).error, /lookup failed/);
+});
+
 test("hook without a known platform does not misreport missing identity as no_task", () => {
   const root = projectCopy();
   const env = { PATH: process.env.PATH };
@@ -136,7 +161,7 @@ test("legacy hook registrations migrate in place without duplicates or unrelated
     assert.equal(install(root).changed, true);
     const migrated = JSON.parse(fs.readFileSync(file));
     const expected = structuredClone(original);
-    expected.hooks.UserPromptSubmit[0].hooks[0].command = `atlas hook --platform ${platform}`;
+    expected.hooks.UserPromptSubmit[0].hooks[0].command = platform === "claude" ? DEFAULT_COMMAND : "atlas hook --platform codex";
     assert.deepEqual(migrated, expected);
     assert.equal(install(root).changed, false);
   }

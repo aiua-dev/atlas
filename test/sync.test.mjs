@@ -4,7 +4,13 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { DEFAULT_COMMAND } from "../plugins/atlas/lib/claude-install.mjs";
 import { syncTrellis, classifySpecLine, formatSyncReport } from "../plugins/atlas/lib/sync.mjs";
+
+// A developer's own global hook must not change project-only fixture expectations.
+const configHome = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-sync-home-"));
+process.env.CLAUDE_CONFIG_DIR = configHome;
+test.after(() => fs.rmSync(configHome, { recursive: true, force: true }));
 
 function makeProject() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "atlas-sync-"));
@@ -169,7 +175,7 @@ test("sync 自动注册 Claude 钩子，无需用户另跑命令", () => {
 
   const settings = JSON.parse(fs.readFileSync(path.join(root, ".claude", "settings.json"), "utf8"));
   const registrations = settings.hooks.UserPromptSubmit.flatMap((entry) => entry.hooks);
-  assert.ok(registrations.some((hook) => hook.command === "atlas hook --platform claude"));
+  assert.ok(registrations.some((hook) => hook.command === DEFAULT_COMMAND));
 });
 
 test("重复 sync 不重复注册钩子", () => {
@@ -198,7 +204,7 @@ test("sync 清理共存的旧 Atlas 注册，保留新命令与其他 hook", () 
     ] }] } }));
     syncTrellis(root);
     const commands = JSON.parse(fs.readFileSync(file)).hooks.UserPromptSubmit.flatMap((entry) => entry.hooks.map((hook) => hook.command));
-    assert.deepEqual(commands, [`atlas hook --platform ${platform}`, "keep-me"]);
+    assert.deepEqual(commands, [platform === "claude" ? DEFAULT_COMMAND : "atlas hook --platform codex", "keep-me"]);
     assert.equal(syncTrellis(root).hooks[0].status, "present");
   }
 });
