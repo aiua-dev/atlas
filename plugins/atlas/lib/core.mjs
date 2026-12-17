@@ -5,9 +5,15 @@ import path from "node:path";
 import { parseDecisions, decisionReference, formatDecisionReference,
   validateDecisionIntent, matchesDecisionIntent, decisionConflictIssues } from "./decisions.mjs";
 
+import { adjacentPair, learnAssociations, queryAssociations, namedOwner, graphNeighbors } from "./associations.mjs";
+import { learningFeedback, manageLearning, matchLearning, trackMiss } from "./learning.mjs";
+import { assessLocalCoverage, localNotice } from "./coverage.mjs";
+import { candidatesFor, invert, readIndex, seedIndex, writeIndex } from "./postings.mjs";
+import { queryIntent, supplement } from "./intent.mjs";
+
 const CONFIG_RELATIVE_PATH = path.join(".atlas", "config.json");
 // 索引结构变更时必须递增，否则旧缓存会按 size/mtime 复用出缺少新字段的文档对象。
-const INDEX_VERSION = 4;
+const INDEX_VERSION = 9;
 const DEFAULT_LIMITS = {
   maxResults: 6,
   maxRelated: 2,
@@ -52,10 +58,10 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
-function writeJsonAtomic(file, value) {
+function writeJsonAtomic(file, value, indent = 2) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  fs.writeFileSync(temp, `${JSON.stringify(value, null, indent)}\n`, "utf8");
   fs.renameSync(temp, file);
 }
 
@@ -63,26 +69,40 @@ function normalizeText(value) {
   return String(value ?? "").normalize("NFKC").toLowerCase();
 }
 
-function tokenize(value) {
-  const normalized = normalizeText(value);
-  const result = new Set();
-  for (const match of normalized.matchAll(/[a-z0-9][a-z0-9_.:/-]*|\p{Script=Han}+/gu)) {
-    const token = match[0];
-    if (/^\p{Script=Han}+$/u.test(token)) {
-      if (token.length <= 16) result.add(token);
-      for (let size = 2; size <= Math.min(3, token.length); size += 1) {
-        for (let i = 0; i <= token.length - size; i += 1) {
-          result.add(token.slice(i, i + size));
-        }
+// 查询只需唯一词，索引保留实际词频。同一短词不能因同时是整体和拆词而重复计数。
+function* tokens(value) {
+  for (const [token] of normalizeText(value).matchAll(/[a-z0-9][a-z0-9_.:/-]*|\p{Script=Han}+/gu)) {
+    if (/^\p{Script=Han}/u.test(token)) {
+      if (token.length <= 16) yield token;
+      for (let size = 2; size <= 3 && size < token.length; size++) {
+        for (let i = 0; i <= token.length - size; i++) yield token.slice(i, i + size);
       }
-    } else if (token.length >= 2 || token === "id") {
-      result.add(token);
+    } else if (token.length >= 2) {
+      yield token;
       for (const part of token.split(/[._:/-]+/)) {
-        if (part.length >= 2 || part === "id") result.add(part);
+        if (part !== token && part.length >= 2) yield part;
       }
     }
   }
-  return [...result];
+}
+
+function tokenize(value) {
+  return [...new Set(tokens(value))];
+}
+
+function field(text, limit = Infinity) {
+  const tf = Object.create(null);
+  let size = 0, length = 0;
+  for (const term of tokens(text)) {
+    if (tf[term] === undefined) {
+      if (size >= limit) continue;
+      tf[term] = 0;
+      size++;
+    }
+    tf[term]++;
+    length++;
+  }
+  return { tf, length };
 }
 
 function globToRegExp(glob) {
@@ -150,9 +170,13 @@ export function loadProject(projectRoot) {
   if (!fs.existsSync(configPath)) {
     throw new Error(`未找到 Atlas 配置：${configPath}`);
   }
-  const raw = readJson(configPath);
+  const text = fs.readFileSync(configPath, "utf8");
+  const raw = JSON.parse(text);
   if (raw.version !== 1) throw new Error(`不支持 Atlas 配置版本：${raw.version}`);
-  return { root, configPath, config: mergeConfig(raw), rawConfig: raw };
+  // Feedback policy is evaluated per request, not an input to document revisions.
+  const { feedback, ...routing } = raw;
+  return { root, configPath, config: mergeConfig(raw), rawConfig: raw,
+    configHash: sha256(JSON.stringify(routing)), legacyHash: sha256(text) };
 }
 
 export function cachePathFor(projectRoot) {
@@ -178,7 +202,15 @@ function sourceMatcher(config) {
   };
 }
 
-function collectFiles(root, config) {
+function collectFiles(root, config, watch = new Map(), check = () => {}) {
+  // Snapshot directories before enumeration, including absent roots and entrypoints.
+  // A create/delete during enumeration then invalidates the next check, not the next build.
+  function observe(absolute) {
+    const key = posixRelative(root, absolute);
+    const stat = fs.statSync(absolute, { throwIfNoEntry: false });
+    watch.set(key, stat ? [stat.mtimeMs, stat.ctimeMs] : null);
+    return stat;
+  }
   const excluded = config.exclude.map(globToRegExp);
   const matchesSource = sourceMatcher(config);
   const files = new Map();
@@ -186,13 +218,14 @@ function collectFiles(root, config) {
 
   for (const entry of config.entrypoints) {
     const absolute = path.join(root, entry);
-    if (fs.existsSync(absolute) && fs.statSync(absolute).isFile()) files.set(entry, matchesSource(entry));
+    if (observe(absolute)?.isFile()) files.set(entry, matchesSource(entry));
   }
   for (const source of config.sources) {
     const base = staticGlobBase(source.glob);
     const absolute = path.join(root, base);
-    if (!fs.existsSync(absolute)) continue;
-    if (fs.statSync(absolute).isFile()) {
+    const baseStat = observe(absolute);
+    if (!baseStat) continue;
+    if (baseStat.isFile()) {
       const relative = posixRelative(root, absolute);
       if (globToRegExp(source.glob).test(relative)) files.set(relative, source);
     } else {
@@ -201,7 +234,10 @@ function collectFiles(root, config) {
   }
 
   function walk(directory) {
+    check();
+    observe(directory);
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      check();
       if (entry.isSymbolicLink()) continue;
       const absolute = path.join(directory, entry.name);
       const relative = posixRelative(root, absolute);
@@ -246,42 +282,13 @@ function isIdentifier(term) {
   return false;
 }
 
-/**
- * 逆文档频率表。
- *
- * 中文按 2/3-gram 切分会产生大量无区分度的碎片：`字段` 出现在 47% 的文档里，
- * `数据` 出现在 56% 里，命中它们几乎不携带信息；而真正有区分度的标识符
- * （如 `tabvisits`）只出现在个别文档中。不区分这两类词，排序会被高频词主导，
- * 这也是「查询词与文档用词重合却排不出正确答案」的主要成因。
- *
- * IDF 取 log(1 + N / df)，并将出现超过半数文档的词压到接近零权重。
- * 纯统计量，不依赖任何模型，结果确定可复现。
- */
-const IDF_MAJORITY_RATIO = 0.5;
+// [字段权重, 长度归一化系数 b]。短标题与维护者给出的别名比正文更集中。
+const FIELDS = {
+  name: [5, 0.2], title: [6, 0.25], summary: [3, 0.3], aliases: [5, 0.3],
+  descriptions: [2, 0.5], headings: [2, 0.75], body: [0.4, 0.8], sections: [0.4, 0]
+};
 
-function buildIdf(documents) {
-  const total = documents.length || 1;
-  const documentFrequency = new Map();
-  for (const document of documents) {
-    const seen = new Set([...document.keyTerms, ...document.bodyTerms]);
-    for (const section of document.sections ?? []) {
-      for (const term of section.keyTerms) seen.add(term);
-      for (const term of section.bodyTerms) seen.add(term);
-    }
-    for (const term of seen) {
-      documentFrequency.set(term, (documentFrequency.get(term) ?? 0) + 1);
-    }
-  }
-  const idf = new Map();
-  for (const [term, df] of documentFrequency) {
-    const ratio = df / total;
-    // 过半文档都含有的词不构成区分信号，权重压到最低但不完全归零，
-    // 以免长查询里所有词都是高频词时全盘归零而失去排序依据。
-    const value = ratio > IDF_MAJORITY_RATIO ? 0.05 : Math.log(1 + total / df);
-    idf.set(term, value);
-  }
-  return { idf, total };
-}
+const SECTION_FIELDS = { heading: [4, 0.3], ancestors: [0.8, 0.4], body: [1, 0.75] };
 
 function weightOf(idfTable, term) {
   // 未出现在语料中的词（新词、生僻标识符）给予高于平均的权重：
@@ -297,8 +304,10 @@ function weightOf(idfTable, term) {
  * 当成 H1，其后数百行正文全部挂到它下面，标题层级随之失真，章节定位失效。
  * 同时支持 ```` ``` ```` 与 `~~~` 两种围栏，且按围栏字符与长度配对闭合。
  */
-function scanHeadings(lines) {
+function scanMarkdown(lines, relative) {
   const headings = [];
+  const links = [];
+  const pairs = [], adjacent = [];
   let fence = null;
 
   for (let index = 0; index < lines.length; index += 1) {
@@ -319,8 +328,14 @@ function scanHeadings(lines) {
 
     const match = line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
     if (match) headings.push({ level: match[1].length, title: match[2], line: index + 1 });
+    if (line.includes("](")) collectLinks(line, relative, links, index + 1);
+    const observation = adjacentPair(line, index + 1);
+    if (observation) adjacent.push(observation);
+    // 只认标题或定义行开头声明的「中文名（EnglishIdentifier）」；不从普通括注猜译。
+    const pair = (match?.[2] ?? line).match(/^\s*(?:[-*]\s+)?(\p{Script=Han}{2,16})\s*[（(]`?([a-zA-Z][a-zA-Z0-9_-]{1,63})`?[）)]\s*(?:$|[：:])/u);
+    if (pair) pairs.push([pair[1], normalizeText(pair[2])]);
   }
-  return headings;
+  return { headings: annotateHeadings(headings, lines.length), links, pairs, adjacent };
 }
 
 /**
@@ -344,94 +359,135 @@ function annotateHeadings(headings, totalLines) {
   return headings;
 }
 
-function parseMarkdownLinks(text, root, relativePath) {
-  const links = [];
-  for (const match of text.matchAll(/\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
-    const href = match[1];
-    if (/^(?:[a-z]+:|#)/i.test(href)) continue;
+// 只接受本地行内链接。标签和紧邻的表格说明/冒号说明是目标的别名，
+// 不把整段来源正文或自动推测的翻译传播给目标。
+function collectLinks(line, relative, links, number) {
+  const prose = line.replace(/(`+).*?\1/g, (span) => span.includes("](") ? " " : span);
+  for (const match of prose.matchAll(/(?<![!\\])\[([^\[\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
+    const [, label, href] = match;
+    if (/^(?:[a-z]+:|#|\/)/i.test(href)) continue;
     const [pathname, anchor = ""] = href.split("#", 2);
-    const decoded = decodeURIComponent(pathname);
-    const absolute = path.resolve(root, path.dirname(relativePath), decoded);
-    if (!absolute.startsWith(`${root}${path.sep}`) && absolute !== root) continue;
-    links.push({ path: posixRelative(root, absolute), anchor });
+    let decoded;
+    try {
+      decoded = decodeURIComponent(pathname);
+      decodeURIComponent(anchor);
+    } catch { continue; }
+    // Resolve inside the logical tree: a path that exits and re-enters via
+    // the owner's directory name must not change meaning under another root.
+    if (path.isAbsolute(decoded)) continue;
+    const target = path.posix.join(path.posix.dirname(relative), decoded.split(path.sep).join("/"));
+    if (target === ".." || target.startsWith("../") || target === ".") continue;
+    if (target === relative) continue;
+    const tail = prose.slice(match.index + match[0].length);
+    const description = tail.match(/^\s*(?:[：:]|\|)\s*([^|\[]{1,160})/u)?.[1] ?? "";
+    links.push({ path: target, anchor, line: number, label: label.trim().slice(0, 120), description: description.trim() });
   }
-  return links;
 }
 
-/**
- * 章节级索引的最小与最大跨度。
- *
- * 下限只排除「标题下没有任何正文」的空壳小节；过高的下限会把真实文档里
- * 三五行就把字段语义写清的短章节一并排除，那恰恰是最有定位价值的单元。
- * 上限用来防止整份长文件被当作单一切片，与短文档竞争时词面密度吃亏。
- */
-const SECTION_MIN_LINES = 3;
-const SECTION_MAX_LINES = 160;
+// 反向边始终从本轮正向边重建：源改名、删除或改标签时，即使目标未改也要刷新。
+function buildBacklinks(documents) {
+  const owners = new Map();
+  for (const doc of documents) {
+    doc.backlinks = [];
+    if (!isTaskArtifact(doc)) owners.set(doc.path, doc);
+  }
+  for (const source of owners.values()) {
+    const seen = new Set();
+    for (const { path: target, ...link } of source.links) {
+      const owner = owners.get(target);
+      if (!owner) continue;
+      const key = JSON.stringify([target, link.anchor, link.label, link.description]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      owner.backlinks.push({ source: source.path, ...link });
+    }
+  }
+  for (const doc of owners.values()) {
+    // 同一别名即使被大量目录重复引用，也只能贡献一份词频。
+    const unique = (key) => [...new Set(doc.backlinks.map((link) => link[key]))].join("\n");
+    doc.fields.aliases = field(unique("label"));
+    doc.fields.descriptions = field(unique("description"));
+  }
+}
 
-/**
- * 从标题树中选出可检索的章节单元。
- *
- * 选择规则：层级不低于 2（一级标题即文档本身，由文档级索引承担），
- * 且跨度落在 [SECTION_MIN_LINES, SECTION_MAX_LINES] 之间。
- * 跨度过大的章节向下寻找子标题切分；跨度过小的章节跳过，由父级代表。
- */
-function sectionsFromHeadings(headings, lines) {
+// 只保留项目中双向唯一的定义。歧义不展开，也不跨项目或沿多跳推导。
+function glossary(documents) {
+  const names = new Map();
+  function add(key, value) {
+    if (!names.has(key)) names.set(key, value);
+    else if (names.get(key) !== value) names.set(key, null);
+  }
+  for (const doc of documents) {
+    if (isTaskArtifact(doc)) continue;
+    for (const [zh, symbol] of doc.pairs) {
+      add(zh, symbol);
+      add(symbol, zh);
+    }
+  }
+  return [...names].filter(([name, other]) => other && names.get(other) === name);
+}
+
+// 章节只拥有本标题到下一标题之前的正文。祖先链提供语境，不重复收录子章节正文。
+function sectionUnit(heading, parents, anchor, line, endLine, body) {
+  const headingPath = [...parents, heading];
+  const fields = { heading: field(heading), ancestors: field(parents.join("\n")), body: field(body, 4000) };
+  return { heading, headingPath, anchor, line, endLine, fields,
+    keyTerms: tokenize(headingPath.join("\n")) };
+}
+
+function sectionsFromHeadings(headings, lines, decisions) {
   const sections = [];
-  for (const heading of headings) {
-    if (heading.level < 2 || heading.level > 4) continue;
-    const span = heading.endLine - heading.line + 1;
-    if (span < SECTION_MIN_LINES) continue;
-
-    // 标题下一行起若没有任何非空正文，视为空壳小节，不构成检索单元。
-    const bodyLines = lines.slice(heading.line, heading.endLine);
-    if (!bodyLines.some((line) => line.trim() !== "")) continue;
-
-    // 跨度过大且有子标题时，交给子标题表达，自身不再作为独立单元。
-    const hasChild = headings.some(
-      (item) => item.level > heading.level && item.line > heading.line && item.line <= heading.endLine
-    );
-    if (span > SECTION_MAX_LINES && hasChild) continue;
-
-    const body = lines.slice(heading.line, heading.endLine).join("\n");
-    // 打分用的标题词表必须包含完整祖先链。
-    // 在七段式模板下，`1. Scope / Trigger`、`3. Contracts` 这类子标题在同级
-    // 反复重名，单独看毫无区分度；只有连同父级 Scenario 标题一起构成
-    // 「Scenario: X → 3. Contracts」这样的路径，才具备定位能力。
-    const titleChain = [...(heading.path ?? []), heading.title];
-    sections.push({
-      anchor: heading.anchor,
-      heading: heading.title,
-      headingPath: titleChain,
-      level: heading.level,
-      line: heading.line,
-      endLine: heading.endLine,
-      keyTerms: tokenize(
-        `${titleChain.join("\n")}\n${titleChain.map((item) => slugifyHeading(item)).join("\n")}`
-      ),
-      bodyTerms: tokenize(body).slice(0, 4000)
-    });
+  for (const [i, h] of headings.entries()) {
+    if (h.level < 2 || decisions.some((d) => h.line >= d.line && h.line <= d.endLine)) continue;
+    const next = headings[i + 1]?.line ?? Infinity;
+    const end = Math.min(h.endLine, next - 1);
+    // 长章节按实际读取预算切窗，避免命中在末尾却只返回开头 60 行。
+    for (let line = h.line; line <= end; line += HEADING_SPAN_LIMIT) {
+      const last = Math.min(end, line + HEADING_SPAN_LIMIT - 1);
+      const start = Math.max(h.line, line - 1);
+      const body = lines.slice(start, last).map((text, j) => {
+        const number = start + j + 1;
+        return decisions.some((d) => number >= d.line && number <= d.endLine) ? "" : text;
+      }).join("\n");
+      if (!body.trim()) continue;
+      const unit = sectionUnit(h.title, h.path, h.anchor, line, last, body);
+      unit.headingLine = h.line;
+      sections.push(unit);
+    }
   }
   return sections;
 }
 
-function parseDocument(root, relative, source, text, stat, maxBodyTerms) {
+function parseDocument(relative, source, text, stat, maxBodyTerms) {
   const isMarkdown = /\.md$/i.test(relative);
   const lines = text.split(/\r?\n/);
-  const headings = isMarkdown ? annotateHeadings(scanHeadings(lines), lines.length) : [];
+  const { headings, links, pairs, adjacent } = isMarkdown
+    ? scanMarkdown(lines, relative) : { headings: [], links: [], pairs: [], adjacent: [] };
+  // 约定式 Markdown 摘要：主标题后的第一段引用，仅取第一行。
+  const lead = headings[0]?.level === 1
+    ? lines.slice(headings[0].line, headings[0].line + 3).find((line) => line.trim()) : null;
+  const summary = lead?.match(/^>\s+(.+)/)?.[1].slice(0, 240) ?? "";
   const title = headings.find((heading) => heading.level === 1)?.title || path.basename(relative);
-  const keyText = `${relative}\n${title}\n${headings.map((heading) => heading.title).join("\n")}`;
+
   const knowledge = isMarkdown ? parseDecisions(text) : { decisions: [], issues: [] };
   knowledge.issues.push(...decisionConflictIssues(knowledge.decisions));
-  const sections = isMarkdown ? sectionsFromHeadings(headings, lines).filter((section) =>
-    !knowledge.decisions.some((item) => section.line >= item.line && section.line <= item.endLine)
-  ) : [];
-  for (const item of knowledge.decisions) {
-    sections.push({
-      anchor: `atlas-decision:${item.id}`, heading: item.title,
-      headingPath: [title, item.title], level: 3, line: item.line, endLine: item.endLine,
-      keyTerms: tokenize(`${title}\n${item.title}\n${item.id}${item.topic ? `\n${item.topic}` : ""}`),
-      bodyTerms: tokenize([item.claim, item.reason, item.evidence, item.revisit].filter(Boolean).join("\n"))
-    });
+  const searchable = isMarkdown && !isTaskArtifact(source);
+  const sections = searchable ? sectionsFromHeadings(headings, lines, knowledge.decisions) : [];
+  for (const item of searchable ? knowledge.decisions : []) {
+    const unit = sectionUnit(item.title, [title], `atlas-decision:${item.id}`, item.line, item.endLine,
+      [item.claim, item.reason, item.evidence, item.revisit].filter(Boolean).join("\n"));
+    unit.fields.heading = field(`${item.title}\n${item.id}\n${item.topic ?? ""}`);
+    unit.keyTerms = tokenize(`${title}\n${item.title}\n${item.id}\n${item.topic ?? ""}`);
+    sections.push(unit);
+  }
+  const body = field(text, maxBodyTerms);
+  const headingField = field(headings.filter((h) => h.level > 1).map((h) => h.title).join("\n"));
+  // 章节有独立预算。保留超出全文上限的词和章节专有标签，但不重复计算嵌套章节的词频。
+  const extra = Object.create(null);
+  for (const section of sections) {
+    for (const term of [...section.keyTerms, ...Object.keys(section.fields.body.tf)]) {
+      if (!body.tf[term] && !headingField.tf[term]) extra[term] = 1;
+    }
   }
   return {
     path: relative,
@@ -443,115 +499,214 @@ function parseDocument(root, relative, source, text, stat, maxBodyTerms) {
     sections,
     ...(knowledge.decisions.length ? { decisions: knowledge.decisions.map(decisionReference) } : {}),
     ...(knowledge.issues.length ? { knowledgeIssues: knowledge.issues } : {}),
-    links: isMarkdown ? parseMarkdownLinks(text, root, relative) : [],
-    keyTerms: tokenize(keyText),
-    bodyTerms: tokenize(text).slice(0, maxBodyTerms),
+    links, pairs, adjacent,
+    fields: {
+      name: field(`${relative}\n${path.parse(relative).name}`),
+      title: field(title), summary: field(summary),
+      headings: headingField, body,
+      sections: { tf: extra, length: Object.keys(extra).length }
+    },
     size: stat.size,
     mtimeMs: stat.mtimeMs
   };
 }
 
+function compatibleIndex(index, project, version = INDEX_VERSION) {
+  return index.indexVersion === version && index.realRoot === fs.realpathSync(project.root) &&
+    (index.configHash === project.configHash || index.configHash === project.legacyHash);
+}
+
+// Kettu can link the shared .atlas directory and knowledge trees into a new
+// workspace. Config equality alone is not proof: every watched directory,
+// missing entrypoint and document must still refer to the same live source.
+function seedLinkedWorkspace(project, cachePath, check) {
+  const dir = path.dirname(project.configPath);
+  let fd;
+  try {
+    if (!fs.lstatSync(dir).isSymbolicLink()) return;
+    const shared = fs.realpathSync(dir);
+    if (path.basename(shared) !== ".atlas") return;
+    const owner = path.dirname(shared);
+    const donor = cachePathFor(owner);
+    if (donor === cachePath) return;
+    fd = fs.openSync(donor, "r");
+    const index = readIndex(fd);
+    if (!index?.pagesHash || !index.watch?.length || !compatibleIndex(index, { ...project, root: owner })) return;
+    const watched = new Map(index.watch);
+    const required = [...project.config.entrypoints, ...project.config.sources.map(s => staticGlobBase(s.glob))];
+    if (!required.every(file => watched.has(posixRelative(owner, path.join(owner, file))))) return;
+    function sharedSource(file, stamp, size) {
+      check();
+      if (path.isAbsolute(file) || file.split(/[\\/]/).includes("..")) return false;
+      const from = path.join(owner, file), to = path.join(project.root, file);
+      const stat = fs.statSync(to, { throwIfNoEntry: false });
+      if (!stamp) return !stat && !fs.existsSync(from);
+      return stat && stat.mtimeMs === stamp[0] && stat.ctimeMs === stamp[1] &&
+        (size === undefined || stat.size === size) && fs.realpathSync.native(to) === fs.realpathSync.native(from);
+    }
+    if (!index.watch.every(([file, stamp]) => sharedSource(file, stamp)) ||
+        !index.documents.every((doc) => sharedSource(doc.path, [doc.mtimeMs, doc.ctimeMs], doc.size))) return;
+    seedIndex(fd, cachePath, project.root, check);
+  } catch { /* Optional fast path: keep normal missing-index behavior. */ }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
 export function buildIndex(projectRoot) {
   const project = loadProject(projectRoot);
-  const configText = fs.readFileSync(project.configPath, "utf8");
-  const configHash = sha256(configText);
+  const { configHash } = project;
   const cachePath = cachePathFor(project.root);
-  let previous = null;
-  if (fs.existsSync(cachePath)) {
-    try {
-      const parsed = readJson(cachePath);
-      if (parsed.indexVersion === INDEX_VERSION && parsed.root === project.root && parsed.configHash === configHash) {
-        previous = parsed;
-      }
-    } catch {
-      previous = null;
-    }  }
+  return withCacheFile(cachePath, (parsed) => {
+    // v7/v8 supply revision identities only; reparse before retaining a vote.
+    const previous = parsed && [INDEX_VERSION, 8, 7].some((v) => compatibleIndex(parsed, project, v))
+      ? parsed : null;
+    return rebuildIndex(project, configHash, cachePath, previous);
+  });
+}
+
+function rebuildIndex(project, configHash, cachePath, previous, check = () => {}) {
+  const watch = new Map();
   const previousByPath = new Map((previous?.documents ?? []).map((document) => [document.path, document]));
   const documents = [];
   let readCount = 0;
   let reusedCount = 0;
-  for (const [relative, source] of collectFiles(project.root, project.config)) {
+  for (const [relative, source] of collectFiles(project.root, project.config, watch, check)) {
+    check();
     const absolute = path.join(project.root, relative);
     const stat = fs.statSync(absolute);
     const old = previousByPath.get(relative);
     if (
-      old && old.size === stat.size && old.mtimeMs === stat.mtimeMs &&
+      previous?.indexVersion === INDEX_VERSION && (previous.pagesHash || !old?.links?.length) &&
+      old?.revision && old.size === stat.size &&
+      old.mtimeMs === stat.mtimeMs && old.ctimeMs === stat.ctimeMs &&
       old.role === (source.role || "reference") && old.authority === Number(source.authority ?? 50)
     ) {
-      documents.push(old);
-      reusedCount += 1;
-      continue;
+      try {
+        documents.push({ ...old, sections: [...old.sections] }); // Detach all reused pages before closing the old file.
+        reusedCount += 1;
+        continue;
+      } catch (error) {
+        if (error.code !== "ATLAS_PAGE") throw error; // Reparse damaged pages only.
+      }
     }
     const text = fs.readFileSync(absolute, "utf8");
-    documents.push(parseDocument(project.root, relative, source, text, stat, project.config.limits.maxBodyTerms));
+    const doc = parseDocument(relative, source, text, stat, project.config.limits.maxBodyTerms);
+    doc.ctimeMs = stat.ctimeMs;
+    doc.contentHash = sha256(text);
+    // Preserve verification across a touch, but never resurrect an old vote on A → B → A.
+    doc.revision = old?.revision && old.contentHash === doc.contentHash ? old.revision : crypto.randomUUID();
+    documents.push(doc);
     readCount += 1;
   }
+  check();
+  buildBacklinks(documents);
   const index = {
+    watch: [...watch],
     indexVersion: INDEX_VERSION,
     root: project.root,
+    realRoot: fs.realpathSync(project.root),
     configHash,
     scannedAt: new Date().toISOString(),
     scannedAtMs: Date.now(),
     stats: { documents: documents.length, readCount, reusedCount },
-    // IDF 表随索引一起算并缓存：它依赖全量语料，逐次查询重算既慢又不一致。
-    idf: buildIdf(documents),
+    glossary: glossary(documents),
+    associations: learnAssociations(documents.filter((doc) => !isTaskArtifact(doc))),
+    ...invert(documents, isTaskArtifact),
     documents
   };
-  writeJsonAtomic(cachePath, {
-    ...index,
-    idf: { ...index.idf, idf: Object.fromEntries(index.idf.idf) }
-  });
+  check();
+  writeIndex(cachePath, index);
   return { index, cachePath, config: project.config };
 }
 
-/**
- * 从缓存读出的索引需要修复不可序列化的结构。
- *
- * IDF 显式序列化为对象，在查询前还原 Map。早期 v2 缓存直接序列化
- * Map 导致权重丢成 {}；只用缓存中的词表修复，不重新读取项目文件。
- */
-function reviveIndex(index) {
-  const idf = index.idf?.idf;
-  if (idf && !(idf instanceof Map)) {
-    index.idf = Object.keys(idf).length > 0
-      ? { idf: new Map(Object.entries(idf)), total: index.idf.total }
-      : buildIdf(index.documents);
-  }
-  return index;
+// A writer can replace index.json during a query. The manifest and all its
+// lazy pages must use the same open file, including across async embedding calls.
+function withCacheFile(file, use) {
+  let fd, index;
+  try {
+    fd = fs.openSync(file, "r");
+    index = readIndex(fd);
+  } catch { /* Treat an unreadable manifest like a missing cache. */ }
+  if (fd === undefined) return use(null);
+  const close = () => fs.closeSync(fd);
+  let value;
+  try { value = use(index); }
+  catch (error) { close(); throw error; }
+  if (value instanceof Promise) return value.finally(close);
+  close();
+  return value;
 }
 
-function ensureIndex(projectRoot, force = false, cacheOnly = false) {
+function refreshBudget(hook) {
+  const deadline = hook ? performance.now() + 400 : Infinity;
+  return () => {
+    if (performance.now() > deadline) throw new Error("增量更新超时");
+  };
+}
+
+// A missing watch list is restored once by a writable lookup.
+// A hook has a cooperative budget: never publish a partial snapshot on timeout.
+function refreshIfChanged(project, cachePath, previous, check) {
+  const changed = (relative, stamp, size) => {
+    check();
+    const stat = fs.statSync(path.join(project.root, relative), { throwIfNoEntry: false });
+    if (!stat || !stamp) return Boolean(stat) !== Boolean(stamp);
+    return stat.mtimeMs !== stamp[0] || stat.ctimeMs !== stamp[1] || (size !== undefined && stat.size !== size);
+  };
+  if (!previous.watch || previous.watch.some(([file, stamp]) => changed(file, stamp)) ||
+      previous.documents.some((doc) => changed(doc.path, [doc.mtimeMs, doc.ctimeMs], doc.size))) {
+    return rebuildIndex(project, project.configHash, cachePath, previous, check);
+  }
+  return { index: previous, cachePath, config: project.config };
+}
+
+function withIndex(projectRoot, { forceRefresh, cacheOnly, hook }, use) {
+  if (forceRefresh) return use(buildIndex(projectRoot));
   const project = loadProject(projectRoot);
   const cachePath = cachePathFor(project.root);
-  if (!force && fs.existsSync(cachePath)) {
+  const missing = { index: { indexVersion: INDEX_VERSION, root: project.root, configHash: null,
+    scannedAt: null, scannedAtMs: null, stats: { documents: 0, readCount: 0, reusedCount: 0 }, documents: [] },
+    cachePath, config: project.config };
+  const stale = { stale: true, config: project.config };
+  const check = refreshBudget(hook);
+  if (!cacheOnly && !fs.existsSync(cachePath)) seedLinkedWorkspace(project, cachePath, check);
+  return withCacheFile(cachePath, (index) => {
+    if (!index || !compatibleIndex(index, project)) return use(cacheOnly || hook ? missing : buildIndex(project.root));
+    index.root = project.root;
+    let current;
     try {
-      const index = readJson(cachePath);
-      const configHash = sha256(fs.readFileSync(project.configPath, "utf8"));
-      if (
-        index.indexVersion === INDEX_VERSION && index.root === project.root && index.configHash === configHash
-      ) {
-        return { index: reviveIndex(index), cachePath, config: project.config };
-      }
-    } catch {
-      // Rebuild corrupt or incompatible caches below.
+      current = cacheOnly ? { index, cachePath, config: project.config } : refreshIfChanged(project, cachePath, index, check);
+    } catch (error) {
+      if (!hook) throw error;
+      return use(stale);
     }
-  }
-  if (cacheOnly) {
-    return {
-      index: {
-        indexVersion: INDEX_VERSION,
-        root: project.root,
-        configHash: null,
-        scannedAt: null,
-        scannedAtMs: null,
-        stats: { documents: 0, readCount: 0, reusedCount: 0 },
-        documents: []
-      },
-      cachePath,
-      config: project.config
+    const recover = (error) => {
+      if (error.code !== "ATLAS_PAGE") throw error;
+      return use(hook ? stale : cacheOnly ? missing : buildIndex(project.root));
     };
-  }
-  return buildIndex(project.root);
+    try {
+      const result = use(current);
+      return result instanceof Promise ? result.catch(recover) : result;
+    } catch (error) { return recover(error); }
+  });
+}
+
+// Global section statistics can change even when both referring files remain.
+function intentRevision(index) {
+  return sha256(JSON.stringify([index.configHash, index.documents.filter((doc) => !isTaskArtifact(doc))
+    .map((doc) => [doc.path, doc.revision])]));
+}
+
+function learningOwners(index) {
+  return new Map(index.documents.filter((doc) => !isTaskArtifact(doc) && doc.revision && !doc.knowledgeIssues?.length)
+    .map((doc) => [doc.path, doc]));
+}
+
+export function learn(projectRoot, options) {
+  return withIndex(projectRoot, { cacheOnly: true }, ({ index, cachePath }) => {
+    if (!index.configHash) throw new Error("学习需要当前项目的有效索引，请先运行 atlas index .");
+    const sessionKey = options.report ? resolveHookSessionKey(options.payload, options.env) : null;
+    return manageLearning(cachePath, index, learningOwners(index), options, sessionKey);
+  });
 }
 
 function routeMatches(route, prompt) {
@@ -596,6 +751,7 @@ function resolveHeading(document, requested) {
 function resultFromDocument(document, reason, score, anchor = "", match = null) {
   return {
     path: document.path,
+    ...(document.contentHash ? { revision: document.contentHash } : {}),
     role: document.role,
     authority: document.authority,
     score,
@@ -654,11 +810,11 @@ function rankDecisions(index, prompt, intent, { includeUnmatched = false } = {})
       const section = document.sections.find((item) => item.anchor === `atlas-decision:${decision.id}`);
       if (!section) continue;
       const keys = new Set(section.keyTerms);
-      const body = new Set(section.bodyTerms);
+      const body = section.fields.body.tf;
       let keyHits = 0, bodyHits = 0, score = 0;
       for (const term of terms) {
         if (keys.has(term)) { keyHits += 1; score += weightOf(idf, term) * 4.5; }
-        else if (body.has(term)) { bodyHits += 1; score += weightOf(idf, term) * 1.4; }
+        else if (Object.hasOwn(body, term)) { bodyHits += 1; score += weightOf(idf, term) * 1.4; }
       }
       if (!includeUnmatched && keyHits + bodyHits === 0) continue;
       ranked.push(resultFromDocument(document, `决策意图 ${intent}`, score,
@@ -669,16 +825,116 @@ function rankDecisions(index, prompt, intent, { includeUnmatched = false } = {})
     a.path.localeCompare(b.path) || a.line - b.line);
 }
 
-export function queryContext({
-  projectRoot,
-  prompt,
-  forceRefresh = false,
-  cacheOnly = false,
-  expandExclusive = false,
-  decisionIntent = "all"
-}) {
+// 问句中的套话不应因在项目文档中罕见而取得高 IDF，也不要跨它们生成 n-gram。
+function queryTerms(prompt, index) {
+  const cleaned = normalizeText(prompt).replace(/在哪里|在哪儿|在哪|哪个|哪些|有什么|为什么|什么|怎样|怎么|如何|是否|请问|一个/gu, " ");
+  const idf = index.idf ?? { idf: new Map(), total: index.documents.length };
+  // 索引归一化后无法区分普通单词与驼峰符号，先从原始查询识别完整标识符。
+  const symbols = new Set();
+  for (const [word] of String(prompt ?? "").matchAll(/[a-zA-Z][a-zA-Z0-9]*/g)) {
+    if (/[a-z][A-Z]/.test(word)) symbols.add(word.toLowerCase());
+  }
+  const terms = tokenize(cleaned).map((term) => {
+    const weight = weightOf(idf, term);
+    // 降低跨助词片段的权重，但保留“目的”“的确”等词作为召回证据。
+    const camel = symbols.has(term);
+    const factor = camel ? 3 : term.includes("的") ? 0.1 : 1;
+    return { term, weight: weight * factor, symbol: camel || isIdentifier(term) };
+  });
+  const literal = new Set(terms.map(({ term }) => term));
+  for (const [name, alias] of index.glossary ?? []) {
+    const present = literal.has(name) || (/^\p{Script=Han}/u.test(name) && cleaned.includes(name));
+    if (!present || literal.has(alias)) continue;
+    terms.push({ term: alias, weight: weightOf(idf, alias) * 0.6, via: name });
+  }
+  for (const hint of queryAssociations(cleaned, literal, index)) {
+    const { term, via } = hint;
+    if (!idf.idf.has(term) || terms.some((item) => item.term === term)) continue;
+    // 两端都常见时（如“服务”和 service），只保留微弱的召回信号。
+    const specificity = Math.max(idf.idf.get(term), idf.idf.get(via) ?? 0);
+    const factor = hint.spelling ? 0.45 : 0.3 * Math.min(1, specificity ** 2 / 2);
+    terms.push({ term, via, hint, weight: idf.idf.get(term) * factor });
+  }
+  // 保留查询侧的符号、助词和扩展权重，章节 IDF 则按独立语料重算。
+  const sectionTerms = terms.filter(({ term }) => index.sectionIdf?.idf.has(term)).map((item) => ({
+    ...item, weight: item.weight * index.sectionIdf.idf.get(item.term) / (idf.idf.get(item.term) ?? 3)
+  }));
+  return { terms, sectionTerms, cleaned };
+}
+
+// BM25F：先合并各字段的归一化词频，再对每个词做一次饱和，避免重复堆词。
+function scoreFields(unit, terms, averages, weights) {
+  const k1 = 2;
+  const fields = Object.entries(weights).map(([key, [weight, b]]) => {
+    const { tf, length } = unit.fields[key];
+    return { key, tf, scale: weight / (1 - b + b * length / (averages[key] || 1)) };
+  });
+  let score = 0, keyHits = 0, bodyHits = 0, localHits = 0;
+  const matched = [];
+  for (const entry of terms) {
+    const { term, weight, symbol } = entry;
+    let tf = 0, keyHit = false, local = false;
+    for (const field of fields) {
+      if (!Object.hasOwn(field.tf, term)) continue;
+      if (field.key !== "ancestors") local = true;
+      const body = field.key === "body" || field.key === "sections";
+      tf += field.tf[term] * field.scale * (body && symbol ? 4 : 1);
+      if (!body) keyHit = true;
+    }
+    if (!tf) continue;
+    score += weight * (k1 + 1) * tf / (k1 + tf);
+    // 共现和拼写候选不能为自动 hook 凑够独立命中数。
+    if (!entry.hint) {
+      if (keyHit) keyHits++;
+      else bodyHits++;
+    }
+    matched.push(entry);
+    if (local) localHits++;
+  }
+  return localHits ? { score, keyHits, bodyHits, matched } : null;
+}
+
+function rankDocument(document, sections, terms, sectionTerms, index) {
+  const doc = scoreFields(document, terms, index.idf.averages, FIELDS);
+  if (!doc) return null; // 文档字段包含章节词表的并集，不依赖文档排名截断。
+  let best = null;
+  for (const id of sections) {
+    const unit = document.sections[id];
+    const hit = scoreFields(unit, sectionTerms, index.sectionIdf.averages, SECTION_FIELDS);
+    if (hit && (!best || hit.score > best.score)) best = { ...hit, unit };
+  }
+  // 每个文件只让最佳章节参与一次，避免相似小节堆叠。两套 IDF 尺度不同，限制加成。
+  const boost = best && document.role !== "knowledge-entrypoint"
+    ? Math.min(doc.score, best.score * (doc.keyHits ? 0.25 : 0.125)) : 0;
+  const documentScore = doc.score * (1 + document.authority / 500);
+  const score = documentScore + boost * (1 + document.authority / 500);
+  return { ...doc, document, score, documentScore, best, tier: semanticTier(document) };
+}
+
+// 只有入选文档才需要比较反向链接锚点与直接命中的章节。
+function locateMatch({ document, matched, best: ranked }) {
+  let best = 0, backlink = null;
+  for (const link of document.backlinks) {
+    const aliases = new Set(tokenize(`${link.label}\n${link.description}`));
+    const strength = matched.reduce((sum, { term, weight }) => sum + (aliases.has(term) ? weight : 0), 0);
+    if (strength > best || (strength > 0 && strength === best && link.anchor && !backlink?.anchor)) {
+      best = strength;
+      backlink = link;
+    }
+  }
+  const target = backlink?.anchor && slugifyHeading(decodeURIComponent(backlink.anchor));
+  const linked = target && document.headings.find((item) => item.anchor === target);
+  // 单个泛词指向的反向锚点不应覆盖更强的本文章节命中。
+  const section = linked && (!ranked || best * 3 >= ranked.score) ? linked : ranked?.unit;
+  return { section, backlink };
+}
+
+export function queryContext(options, snapshot) {
+  const { projectRoot, prompt, expandExclusive = false, decisionIntent = "all" } = options;
   validateDecisionIntent(decisionIntent);
-  const { index, cachePath, config } = ensureIndex(projectRoot, forceRefresh, cacheOnly);
+  if (!snapshot) return withIndex(projectRoot, { forceRefresh: options.forceRefresh, cacheOnly: options.cacheOnly },
+    (current) => queryContext(options, current));
+  const { index, cachePath, config } = snapshot;
   const byPath = new Map(index.documents.map((document) => [document.path, document]));
   const results = [];
   const seen = new Set();
@@ -713,7 +969,7 @@ export function queryContext({
         `显式路由 ${route.id}`,
         1000 - indexInRoute,
         anchor,
-        { type: "explicit", route: route.id }
+        { type: "explicit", route: route.id, anchor }
       ));
     }
   }
@@ -726,150 +982,157 @@ export function queryContext({
       seen.add(result.path);
     }
   }
+  let localCoverage;
   if ((!exclusiveRoute || expandExclusive) && decisionIntent === "all") {
-    const promptTerms = tokenize(prompt);
-    const idfTable = index.idf ?? { idf: new Map(), total: index.documents.length };
-    const semantic = [];
-    for (const document of index.documents) {
-      if (seen.has(document.path)) continue;
-      if (isTaskArtifact(document)) continue;
-      const keyTerms = new Set(document.keyTerms);
-      const bodyTerms = new Set(document.bodyTerms);
-      let keyScore = 0;
-      let bodyScore = 0;
-      let keyHits = 0;
-      let bodyHits = 0;
-      const matched = [];
-      for (const term of promptTerms) {
-        const weight = weightOf(idfTable, term);
-        if (keyTerms.has(term)) {
-          keyHits += 1;
-          keyScore += weight;
-          matched.push(term);
-        } else if (bodyTerms.has(term)) {
-          bodyHits += 1;
-          bodyScore += weight * 0.35;
-          matched.push(term);
-        }
-      }
-      if (keyHits + bodyHits === 0) continue;
-      // 权重由词的信息量决定，而非命中次数：一个只在本文档出现的标识符
-      // 应胜过多个半数文档都有的常用词。
-      const score = keyScore * 4 + bodyScore * 4 + document.authority / 20;
-      semantic.push({
-        kind: "document",
-        document,
-        section: null,
-        score,
-        tier: semanticTier(document),
-        keyHits,
-        bodyHits,
-        matched: [...new Set(matched)].slice(0, 5)
-      });
+    const { terms, sectionTerms, cleaned } = queryTerms(prompt, index);
+    const candidates = [];
+    for (const [document, sections] of candidatesFor(index, terms)) {
+      if (seen.has(document.path) || isTaskArtifact(document)) continue;
+      const best = rankDocument(document, sections, terms, sectionTerms, index);
+      if (best) candidates.push(best);
     }
 
-    // 章节路：命中定位到具体小节，而不只是文件。
-    //
-    // 背景：一份 760 行的规范文件被当作单个排序单元时，其词面密度必然低于
-    // 一份 50 行的短文档，即使真正答案就在它的某个小节里。章节级打分让
-    // 「标题含查询词的小节」单独参与竞争，不再被整份文件的平均值稀释。
-    // 权重上让章节的首词命中略高于文档名命中，因为小节标题比文件名更具体。
-    for (const document of index.documents) {
-      if (seen.has(document.path)) continue;
-      if (isTaskArtifact(document)) continue;
-      for (const section of document.sections ?? []) {
-        const sectionKey = new Set(section.keyTerms);
-        const sectionBody = new Set(section.bodyTerms);
-        let keyScore = 0;
-        let bodyScore = 0;
-        let keyHits = 0;
-        let bodyHits = 0;
-        const matched = [];
-        for (const term of promptTerms) {
-          const weight = weightOf(idfTable, term);
-          if (sectionKey.has(term)) {
-            keyHits += 1;
-            keyScore += weight;
-            matched.push(term);
-          } else if (sectionBody.has(term)) {
-            bodyHits += 1;
-            bodyScore += weight * 0.35;
-            matched.push(term);
-          }
-        }
-        if (keyHits + bodyHits === 0) continue;
-        // 章节标题链路比文档名更具体，权重略高于文档路。
-        const score = keyScore * 4.5 + bodyScore * 4 + document.authority / 20;
-        semantic.push({
-          kind: "section",
-          document,
-          section,
-          score,
-          tier: semanticTier(document),
-          keyHits,
-          bodyHits,
-          matched: [...new Set(matched)].slice(0, 5)
-        });
-      }
-    }
-
-    // 同一文档的多个章节只保留得分最高的一个，避免单文件霸占结果位。
-    const bestPerDocument = new Map();
-    for (const candidate of semantic) {
-      const key = candidate.document.path;
-      const existing = bestPerDocument.get(key);
-      if (
-        !existing ||
-        candidate.score > existing.score ||
-        (candidate.score === existing.score && candidate.kind === "section" && existing.kind === "document")
-      ) {
-        bestPerDocument.set(key, candidate);
-      }
-    }
-
-    // tier 曾经是第一排序键，使 implementation-constraint 类文档（全部 spec）
-    // 结构性排在 canonical-doc / runbook 之后，无论内容多相关都无法晋升。
-    // 实测中一个 39.41 分的 spec 章节被 36.90 分的 runbook 文档压在下面，
-    // 仅因 tier 差两档。改为把 tier 折算成系数：权威仍然重要，但由相关性主导；
-    // 任务工件用乘法压制，避免其重复查询词的词面优势抵消掉档位差距。
+    // 资料角色加权而非硬排序，允许更相关的实施约束胜过概览。
     const rankScore = (candidate) => candidate.score * tierWeight(candidate.tier);
-    const ranked = [...bestPerDocument.values()].sort((left, right) =>
+    const ranked = candidates.sort((left, right) =>
       rankScore(right) - rankScore(left) ||
       right.score - left.score ||
       right.document.authority - left.document.authority
     );
 
-    for (const candidate of ranked) {
-      if (results.length >= config.limits.maxResults) break;
-      seen.add(candidate.document.path);
-      results.push(resultFromDocument(
+    const slots = Math.max(0, config.limits.maxResults - results.length);
+    const symbols = terms.filter((item) => item.symbol && index.idf?.idf.has(item.term));
+    const exact = symbols.length > 0;
+    const named = slots && config.limits.maxRelated > 0 && namedOwner(normalizeText(prompt), ranked);
+    if (named && symbols.every(({ term }) => Object.hasOwn(named.owner.document.fields.name.tf, term))) {
+      // 明确查找文件时比较文件级证据，避免仅因 YAML 等没有章节而输给引用它的指南。
+      for (const item of ranked) item.score = item.documentScore;
+      if (ranked.some((item) => rankScore(item) > rankScore(named.owner))) {
+        named.owner.score *= named.compound ? 2 : 1.25;
+        named.owner.citations = named.sources;
+      }
+      ranked.sort((a, b) => rankScore(b) - rankScore(a));
+    }
+    const selected = ranked.slice(0, slots);
+    const owners = slots && config.limits.maxRelated > 0
+      ? new Map(index.documents.filter((doc) => !isTaskArtifact(doc)).map((doc) => [doc.path, doc])) : null;
+    if (owners && (!exact || selected.length < slots)) {
+      const seeds = [...results.map((item) => owners.get(item.path)).filter(Boolean),
+        ...selected.filter((item) => item.keyHits + item.bodyHits).map((item) => item.document)].slice(0, 3);
+      const lexical = new Map(ranked.map((item) => [item.document.path, item]));
+      const related = [];
+      for (const item of selected) seen.add(item.document.path);
+      for (const { document, evidence } of graphNeighbors(seeds, owners, terms, tokenize)) {
+        if (related.length >= config.limits.maxRelated) break;
+        if (seen.has(document.path)) continue;
+        if (selected.length + related.length === slots) {
+          // 满额时保留前三个词面结果；仅强关系能替换尾部弱命中，精确符号查询只补空位。
+          if (exact || selected.length <= 3 || rankScore(selected.at(-1)) >= rankScore(ranked[0]) * 0.85) break;
+          if (evidence.length < 2 && !evidence.some((link) => link.reciprocal || link.hit)) continue;
+          selected.pop();
+        }
+        const candidate = lexical.get(document.path);
+        related.push({ ...candidate, document, graph: evidence, score: candidate?.score ?? 0 });
+      }
+      selected.push(...related);
+    }
+    // 只补已核实的那一个真源，不把经验扩散成全项目同义词或图谱起点。
+    const feedback = slots && !exact && index.configHash ? learningFeedback(cachePath, learningOwners(index), prompt) : null;
+    const hint = feedback && matchLearning(feedback.hints, prompt);
+    if (hint && !results.some((item) => item.path === hint.owner.path)) {
+      const existing = selected.findIndex((item) => item.document.path === hint.owner.path);
+      const active = hint.status === "active";
+      if (existing < 0 && (selected.length < slots || (active && slots > 1))) {
+        if (selected.length === slots) selected.pop();
+        selected.push({ document: byPath.get(hint.owner.path), learning: hint, score: 0 });
+      } else if (active && existing >= 0) {
+        selected[existing].learning = hint;
+      }
+      if (active && !named) {
+        const position = selected.findIndex((item) => item.learning);
+        if (position > 0) {
+          const [item] = selected.splice(position, 1);
+          // 已有主标题或标识符直接命中时，不为历史经验让出首位。
+          selected.splice(selected[0].keyHits ? 1 : 0, 0, item);
+        }
+      }
+    }
+    if (!matchedRoutes.length) {
+      localCoverage = index.configHash ? assessLocalCoverage(cleaned, terms, selected, rankScore)
+        : { verdict: "missing", reason: "当前缓存缺失或不兼容" };
+      // Report frequency may prompt verification, never change scores or support.
+      if (feedback?.repeatedGap) localCoverage.repeatedGap = feedback.repeatedGap;
+      // Only displace a weak tail, never a near-tie with the leading lexical hit.
+      if (owners && slots > 1 && !named && !hint && ranked.length &&
+          (selected.at(-1)?.graph || rankScore(selected.at(-1)) < rankScore(ranked[0]) * 0.85) &&
+          !terms.some((item) => item.symbol && !index.idf.idf.has(item.term))) {
+        supplement(queryIntent(normalizeText(prompt), terms), index, owners, ranked, selected, slots, symbols);
+      }
+    }
+    for (const candidate of selected) {
+      if (candidate.learning) {
+        const { document, learning } = candidate;
+        const { alias, term, owner, status, support } = learning;
+        const decision = document.decisions?.find((d) => owner.line >= d.line && owner.line <= d.endLine);
+        const heading = document.headings.findLast((h) => h.line <= owner.line && h.endLine >= owner.line);
+        const anchor = decision ? `atlas-decision:${decision.id}` : heading?.anchor ?? "";
+        const result = resultFromDocument(document,
+          `${status === "active" ? "已交叉核对" : "待交叉核对"}的回退线索 ${alias}≈${term}（${support} 份证据）`,
+          candidate.score, anchor, { type: "learning", learning, keyHits: candidate.keyHits ?? 0, bodyHits: candidate.bodyHits ?? 0 });
+        if (!decision) result.line = result.endLine = owner.line;
+        results.push(result);
+        continue;
+      }
+      if (candidate.graph && !candidate.matched) {
+        const edge = candidate.graph[0];
+        const result = resultFromDocument(candidate.document, `一跳关联 ${edge.seed}（${edge.direction === "out" ? "引用" : "被引用"}）`,
+          candidate.score, edge.direction === "out" ? edge.anchor : "", { type: "graph", graph: candidate.graph });
+        if (edge.direction === "in") {
+          result.line = edge.line;
+          result.endLine = edge.line;
+        }
+        results.push(result);
+        continue;
+      }
+      // A joint title match identifies a file, not the section with the most incidental hits.
+      const { section, backlink } = candidate.intent ? {} : locateMatch(candidate);
+      const hints = candidate.matched.filter((item) => item.hint).map((item) => item.hint);
+      const definitions = candidate.matched.filter((item) => item.via && !item.hint).map(({ via, term }) => [via, term]);
+      const hits = candidate.matched.filter((item) => !item.hint).slice(0, 5)
+        .map(({ term, via }) => via ? `${via}→${term}` : term);
+      for (const hint of hints) hits.push(`${hint.spelling ? "疑似拼写" : "共现候选"} ${hint.via}≈${hint.term}`);
+      if (candidate.intent) hits.push(`联合线索（两处引用，待核实）：${candidate.intent.evidence.map(({ word, term }) =>
+        word === term ? term : `${word}关联${term}`).join("、")}`);
+      if (candidate.citations) hits.push(`文件名与 ${candidate.citations.length} 份引用吻合`);
+      if (candidate.graph) hits.push(`一跳关联 ${candidate.graph.map((edge) => edge.seed).join("、")}`);
+      const result = resultFromDocument(
         candidate.document,
-        `命中 ${candidate.matched.join("、")}`,
+        `命中 ${hits.join("、")}` + (backlink ? `；反向链接 ${backlink.source}` : ""),
         candidate.score,
-        candidate.section?.anchor ?? "",
+        section?.anchor ?? "",
         {
-          type: "semantic",
+          type: candidate.graph ? "graph" : "lexical",
+          ...(candidate.graph ? { graph: candidate.graph } : {}),
+          ...(candidate.intent ? { intent: { ...candidate.intent, revision: intentRevision(index) } } : {}),
+          ...(candidate.citations ? { citations: candidate.citations } : {}),
+          ...(hints.length ? { hints } : {}),
+          ...(definitions.length ? { definitions } : {}),
+          ...(backlink ? { backlink: backlink.source, backlinkRevision: byPath.get(backlink.source)?.contentHash } : {}),
           keyHits: candidate.keyHits,
           bodyHits: candidate.bodyHits,
-          section: candidate.section?.heading ?? null
+          ...(candidate.best ? { sectionBM25F: { score: candidate.best.score, line: candidate.best.unit.line,
+            headingLine: candidate.best.unit.headingLine ?? candidate.best.unit.line,
+            headingPath: candidate.best.unit.headingPath, selected: section === candidate.best.unit } } : {}),
+          section: section?.heading ?? section?.title ?? null
         }
-      ));
-    }
-  }
-
-  let relatedCount = 0;
-  if (decisionIntent === "all" && (!exclusiveRoute || expandExclusive) && results.length < config.limits.maxResults) {
-    for (const result of [...results]) {
-      const document = byPath.get(result.path);
-      for (const link of document?.links ?? []) {
-        if (relatedCount >= config.limits.maxRelated || results.length >= config.limits.maxResults) break;
-        const related = byPath.get(link.path);
-        if (!related || seen.has(related.path)) continue;
-        seen.add(related.path);
-        relatedCount += 1;
-        results.push(resultFromDocument(related, `由 ${document.path} 一跳关联`, result.score - 1, link.anchor));
+      );
+      // 不同父级下可能有同名小节，按锚点查首项会丢掉本次选中的真实行号。
+      if (section && !result.decisionId) {
+        result.heading = section.heading ?? section.title;
+        result.line = section.line;
+        result.endLine = Math.min(section.endLine, section.line + HEADING_SPAN_LIMIT - 1);
       }
-      if (relatedCount >= config.limits.maxRelated) break;
+      results.push(result);
     }
   }
 
@@ -878,6 +1141,8 @@ export function queryContext({
     cachePath,
     scannedAt: index.scannedAt,
     stats: index.stats,
+    mode: exclusiveRoute && !expandExclusive ? "explicit" : "lexical",
+    ...(localCoverage ? { localCoverage } : {}),
     matchedRoutes: matchedRoutes.map((route) => route.id),
     trellis: fs.existsSync(path.join(index.root, ".trellis")),
     maxContextChars: config.limits.maxContextChars,
@@ -906,7 +1171,11 @@ export function resolveHookSessionKey(payload = {}, env = process.env) {
     "thread_id", "threadId", "threadID",
     "transcript_path", "transcriptPath", "transcript"
   ]);
-  const environmentValue = env.CODEX_SESSION_ID || env.CODEX_THREAD_ID || env.CODEX_TRANSCRIPT_PATH;
+  const codex = env.CODEX_SESSION_ID || env.CODEX_THREAD_ID || env.CODEX_TRANSCRIPT_PATH;
+  // A manual CLI command has no declared host. Don't guess between two
+  // different inherited identities; explicit hook payloads still win.
+  const claude = env.CLAUDE_CODE_SESSION_ID;
+  const environmentValue = codex && claude && codex !== claude ? null : codex || claude;
   const value = payloadValue || environmentValue;
   return value ? sha256(String(value)).slice(0, 24) : null;
 }
@@ -931,6 +1200,7 @@ function routeSignature(context) {
 function sanitizeRouteResult(result) {
   return {
     path: result.path,
+    ...(result.revision ? { revision: result.revision } : {}),
     role: result.role ?? "reference",
     authority: Number(result.authority ?? 50),
     score: Number(result.score ?? 0),
@@ -947,19 +1217,76 @@ function sanitizeRouteResult(result) {
 }
 
 function routeNodeKey(result) {
+  const unit = result.match?.sectionBM25F;
+  if (!result.decisionId && unit?.selected) return JSON.stringify([result.path, unit.headingPath, result.line]);
   return `${result.path}#${result.decisionId ? `atlas-decision:${result.decisionId}` : result.heading || `${result.line}-${result.endLine}`}`;
 }
 
-// Refresh known decision references from the cache, never from the latest prompt.
-// Reindexing can change a decision's status and line range without changing intent.
-function refreshDecisionNodes(projectRoot, nodes, decisionIntent = "all") {
-  const { index } = ensureIndex(projectRoot, false, true);
+// Refresh the existing intent, never reinterpret a control reply as a new search.
+function refreshNodes({ index, cachePath, config }, nodes, decisionIntent = "all") {
   const byPath = new Map(index.documents.map((document) => [document.path, document]));
+  const hints = nodes.some((node) => node.match?.learning) ? learningFeedback(cachePath, learningOwners(index)).hints : [];
+  const corpus = nodes.some((node) => node.match?.intent) ? intentRevision(index) : null;
   const refreshedNodes = nodes.map((node) => {
     const document = byPath.get(node.path);
-    if (!node.decisions && !node.knowledgeIssues && !document?.decisions && !document?.knowledgeIssues) return node;
-    if (!document) return { ...node, knowledgeIssues: [{ line: node.line,
-      message: "当前索引中没有该决策来源；重新索引并核对真源后再使用。" }] };
+    // Evidence can disappear even when the target itself hasn't changed.
+    const match = node.match;
+    if (match?.intent && match.intent.revision !== corpus) return null;
+    if (match?.backlink && !document?.backlinks.some((link) => link.source === match.backlink &&
+      (!match.backlinkRevision || byPath.get(link.source)?.contentHash === match.backlinkRevision))) return null;
+    if (match?.definitions?.some(([via, term]) => !index.glossary?.some(([a, b]) => a === via && b === term))) return null;
+    if (match?.hints?.some((hint) => !queryAssociations(hint.via, new Set([hint.via]), index).some((item) =>
+      item.term === hint.term && item.spelling === hint.spelling && item.support === hint.support &&
+      JSON.stringify(item.evidence) === JSON.stringify(hint.evidence)))) return null;
+    if (match?.citations?.some((source) => !document?.backlinks.some((link) => link.source === source))) return null;
+    if (match?.graph?.some((edge) => {
+      const source = edge.direction === "out" ? byPath.get(edge.seed) : document;
+      const target = edge.direction === "out" ? node.path : edge.seed;
+      return byPath.get(edge.seed)?.contentHash !== edge.seedRevision || !byPath.has(target) || !source?.links.some((link) =>
+        link.path === target && link.line === edge.line && link.anchor === edge.anchor);
+    })) return null;
+    const hint = node.match?.learning;
+    if (hint) {
+      const current = hints.find((item) => item.id === hint.id);
+      if (!current || current.status !== hint.status || current.support !== hint.support ||
+          !hint.evidence.every((ref) => current.evidence.some((item) => item.revision === ref.revision))) return null;
+      return node; // Both content revisions are unchanged; keep the verified line.
+    }
+    const explicit = node.match?.type === "explicit";
+    if (explicit) {
+      const route = config.routes.find((r) => r.id === node.match.route);
+      const target = node.match.anchor ? `${node.path}#${node.match.anchor}` : node.path;
+      if (!route?.read?.some((ref) => (typeof ref === "string" ? ref : ref.path) === target)) return null;
+    }
+    if (!document) {
+      // Explicit references outside configured globs have no indexed revision.
+      return explicit && !node.revision && fs.existsSync(path.join(index.root, node.path)) ? node : null;
+    }
+    if (!explicit && isTaskArtifact(document)) return null;
+    if (match?.sectionBM25F?.selected && !node.decisionId) {
+      if (node.revision === document.contentHash && node.role === document.role && node.authority === document.authority) return node;
+      if (match.graph || match.backlink || match.hints) return null;
+      // 相同父级下的重名小节或多窗口不凭旧行号复原。变更后不沿用旧分数。
+      const key = JSON.stringify(match.sectionBM25F.headingPath);
+      const units = document.sections.filter((unit) => unit.headingLine && JSON.stringify(unit.headingPath) === key);
+      if (units.length !== 1 || document.headings.filter((h) =>
+        JSON.stringify([...h.path, h.title]) === key).length !== 1) return null;
+      const [unit] = units;
+      const updated = resultFromDocument(document, "原章节已更新，需重新核实", 0, unit.anchor,
+        { ...match, sectionBM25F: { ...match.sectionBM25F, score: null, line: unit.line, headingLine: unit.headingLine } });
+      return sanitizeRouteResult({ ...updated, heading: unit.heading, line: unit.line, endLine: unit.endLine });
+    }
+    if (!node.decisionId && !node.decisions && !node.knowledgeIssues && !document.decisions && !document.knowledgeIssues) {
+      if (node.revision === document.contentHash && node.role === document.role && node.authority === document.authority) return node;
+      // An old reference line or an ambiguous/removed heading is not recoverable.
+      if (match?.graph || match?.backlink || match?.hints) return null;
+      if (explicit && !match.anchor) return sanitizeRouteResult(resultFromDocument(document, node.reason, node.score, "", match));
+      const headings = document.headings.filter((h) => h.title === node.heading);
+      if (headings.length !== 1) return null;
+      const updated = resultFromDocument(document, explicit ? node.reason : "原章节已更新，需重新核实",
+        node.score, headings[0].anchor, match);
+      return updated.line === headings[0].line ? sanitizeRouteResult(updated) : null;
+    }
     let anchor = node.knowledgeAnchor ?? (node.decisionId ? `atlas-decision:${node.decisionId}` : node.heading);
     if (decisionIntent !== "all" && node.match?.type !== "explicit") {
       let decision = document.decisions?.find((item) => item.id === node.decisionId);
@@ -1034,6 +1361,7 @@ function writeSessionGraph(projectRoot, sessionKey, graph) {
 function confidentInitialRoute(context) {
   if (context.matchedRoutes.length > 0) return true;
   const top = context.results[0]?.match;
+  if (context.localCoverage) return context.localCoverage.verdict === "strong" || top?.learning?.status === "active";
   const keyHits = Number(top?.keyHits ?? 0);
   const bodyHits = Number(top?.bodyHits ?? 0);
   return keyHits >= 2 || (keyHits >= 1 && bodyHits >= 1);
@@ -1093,25 +1421,14 @@ function createBranch(context, now) {
   };
 }
 
-export function updateSessionRoute({
-  projectRoot,
-  prompt,
-  payload = {},
-  env = process.env,
-  forceRefresh = false,
-  expandExclusive = false,
-  decisionIntent = "all"
-}) {
+export function updateSessionRoute(options, current) {
+  const { projectRoot, prompt, payload = {}, env = process.env, forceRefresh, expandExclusive = false,
+    decisionIntent = "all" } = options;
   validateDecisionIntent(decisionIntent);
+  if (!current) return withIndex(projectRoot, { forceRefresh }, (snapshot) => updateSessionRoute(options, snapshot));
   const sessionKey = resolveHookSessionKey(payload, env);
   const existingGraph = readSessionGraph(projectRoot, sessionKey);
-  let context = queryContext({
-    projectRoot,
-    prompt,
-    forceRefresh,
-    decisionIntent,
-    cacheOnly: !forceRefresh
-  });
+  let context = queryContext({ projectRoot, prompt, decisionIntent }, current);
   if (expandExclusive && context.matchedRoutes.length > 0) {
     const reactivatesExisting = existingGraph?.branches.some((branch) =>
       branch.id !== existingGraph.activeBranchId &&
@@ -1119,21 +1436,21 @@ export function updateSessionRoute({
       branch.matchedRoutes.some((routeId) => context.matchedRoutes.includes(routeId))
     );
     if (!reactivatesExisting) {
-      context = queryContext({
-        projectRoot,
-        prompt,
-        forceRefresh,
-        decisionIntent,
-        cacheOnly: !forceRefresh,
-        expandExclusive: true
-      });
+      context = queryContext({ projectRoot, prompt, decisionIntent, expandExclusive: true }, current);
     }
   }
 
   if (!confidentInitialRoute(context)) {
+    // Discovery and session activation are separate decisions. Preserve the
+    // original close pair even when a joint lead was inserted at position two.
+    const verdict = context.localCoverage?.verdict;
+    const suggestions = verdict === "ambiguous" ? { ...context, results: context.results.slice(0, 3) }
+      : verdict === "partial" ? context : null;
     return {
       status: "no-match",
       context: null,
+      ...(context.localCoverage ? { localCoverage: context.localCoverage } : {}),
+      ...(suggestions ? { suggestions: contextWithState(suggestions, { mode: "suggestions" }) } : {}),
       graph: graphSummary(existingGraph)
     };
   }
@@ -1182,8 +1499,8 @@ export function updateSessionRoute({
     const added = candidateNodes.filter((node) => !existingKeys.has(routeNodeKey(node)));
     const changed = candidateNodes.filter((node) => {
       const old = existingNodes.get(routeNodeKey(node));
-      return old && (node.decisions || old.decisions || node.knowledgeIssues || old.knowledgeIssues) &&
-        JSON.stringify([node.decisions, node.knowledgeIssues]) !== JSON.stringify([old.decisions, old.knowledgeIssues]);
+      return old && (old.revision !== node.revision ||
+        JSON.stringify([node.decisions, node.knowledgeIssues]) !== JSON.stringify([old.decisions, old.knowledgeIssues]));
     });
     const merged = [];
     const seen = new Set();
@@ -1211,10 +1528,10 @@ export function updateSessionRoute({
     }
   }
 
-  const refreshed = refreshDecisionNodes(projectRoot, branch.nodes, branch.decisionIntent);
+  const refreshed = refreshNodes(current, branch.nodes, branch.decisionIntent);
   const changed = refreshed.filter((node, index) => JSON.stringify(node) !== JSON.stringify(branch.nodes[index]));
   branch.nodes = refreshed;
-  outputResults = outputResults.map((node) => refreshed.find((item) => routeNodeKey(item) === routeNodeKey(node)) ?? node);
+  outputResults = outputResults.map((node) => refreshed.find((item) => routeNodeKey(item) === routeNodeKey(node))).filter(Boolean);
   if (status === "unchanged" && changed.length) { status = "refreshed"; outputResults = changed; }
 
   graph.activeBranchId = branch.id;
@@ -1223,31 +1540,76 @@ export function updateSessionRoute({
 
   return {
     status,
-    context: contextFromBranch(projectRoot, branch, graph, status, outputResults),
+    context: { ...contextFromBranch(projectRoot, branch, graph, status, outputResults), mode: context.mode,
+      ...(context.localCoverage ? { localCoverage: context.localCoverage } : {}) },
     graph: graphSummary(graph)
   };
 }
 
-export function currentSessionFocus({ projectRoot, payload = {}, env = process.env }) {
+export function currentSessionFocus({ projectRoot, payload = {}, env = process.env }, snapshot) {
   const sessionKey = resolveHookSessionKey(payload, env);
   const graph = readSessionGraph(projectRoot, sessionKey);
   if (!graph) return null;
   const branch = graph.branches.find((candidate) => candidate.id === graph.activeBranchId);
   if (!branch) return null;
-  const refreshed = refreshDecisionNodes(projectRoot, branch.nodes, branch.decisionIntent);
+  const restore = (current) => restoreBranch(projectRoot, sessionKey, graph, branch, current);
+  return snapshot ? restore(snapshot) : withIndex(projectRoot, { cacheOnly: true }, restore);
+}
+
+function restoreBranch(projectRoot, sessionKey, graph, branch, current) {
+  if (!current.index.configHash && !branch.nodes.every((node) => node.match?.type === "explicit" && !node.revision)) return null;
+  const refreshed = refreshNodes(current, branch.nodes, branch.decisionIntent);
   const knowledgeChanged = JSON.stringify(refreshed) !== JSON.stringify(branch.nodes);
   if (knowledgeChanged) {
     branch.nodes = refreshed;
+    if (!refreshed.length) {
+      graph.branches = graph.branches.filter((item) => item !== branch);
+      graph.activeBranchId = null;
+    }
     writeSessionGraph(projectRoot, sessionKey, graph);
   }
+  if (!branch.nodes.length) return null;
   const context = contextFromBranch(projectRoot, branch, graph, "focus");
   return knowledgeChanged ? { ...context, knowledgeChanged: true } : context;
 }
 
-export function queryHookContext({ projectRoot, prompt, payload = {}, env = process.env }) {
-  const focus = currentSessionFocus({ projectRoot, payload, env });
-  if (focus) return focus;
-  return updateSessionRoute({ projectRoot, prompt, payload, env }).context;
+// Losing the last node must not turn an acknowledgement into a new search.
+const controlReply = /^\s*(?:好[的啊]?|继续|先算了|算了|暂停|照刚才说的继续|ok(?:ay)?|continue|stop)[!！。.,，\s]*$/i;
+// An explicit correction is a new routing signal, not a conversational acknowledgement.
+// Keep this deliberately narrow: a new noun or the generic “另一个主题” alone must not
+// discard a useful focus. The route may still return suggestions without replacing it.
+const clarificationReply = /(?:^|[\s，,：:])(?:我(?:指|说)的是|我的意思是|更准确地说|准确地说|澄清一下|改成|改为|换成|换为|回到|不是这个|不是那个|不是该项)|(?:^|[\s，,：:])不是[^。！？!?\n]{1,80}?(?:而是|[，,：:]\s*是)|\b(?:I mean|I meant|what I meant was|to clarify|I was referring to|rather than|instead of|go back to|not this|not that)\b/i;
+
+function isClarificationReply(prompt) {
+  return typeof prompt === "string" && clarificationReply.test(prompt);
+}
+
+export function queryHookContext(options, current, allowTracking = true) {
+  const { projectRoot, prompt, payload = {}, env = process.env } = options;
+  if (!current) return withIndex(projectRoot, { hook: true }, (snapshot) => queryHookContext(options, snapshot, allowTracking));
+  if (options.requireIndex && !current.stale && !current.index.configHash) return null;
+  if (current.stale) return { results: [], stale: true, maxContextChars: current.config.limits.maxContextChars };
+  const clarification = isClarificationReply(prompt);
+  const focus = clarification ? null : currentSessionFocus({ projectRoot, payload, env }, current);
+  if (focus || controlReply.test(prompt)) return focus;
+  const route = updateSessionRoute({
+    projectRoot,
+    prompt,
+    payload,
+    env,
+    expandExclusive: clarification
+  }, current);
+  if (route.context) return route.context;
+  if (route.suggestions) return route.suggestions;
+  const question = /[?？]|哪里|在哪|如何|怎么|是否|为什么|\b(?:where|how|why|what)\b/i.test(prompt);
+  if (allowTracking && question && route.localCoverage?.verdict === "uncovered" && current.config.limits.maxResults > 0) {
+    const gap = trackMiss(current, prompt, resolveHookSessionKey(payload, env), learningOwners);
+    if (gap) route.localCoverage.repeatedGap = gap;
+  }
+  if (route.localCoverage?.repeatedGap || (route.localCoverage && question)) {
+    return { results: [], localCoverage: route.localCoverage, maxContextChars: current.config.limits.maxContextChars };
+  }
+  return null;
 }
 
 export function formatContext(context, { hook = false } = {}) {
@@ -1256,26 +1618,32 @@ export function formatContext(context, { hook = false } = {}) {
     return `[Atlas route] unchanged; branch=${context.routeState.branchId}; ` +
       "当前知识节点已覆盖完整任务意图，无需重复读取。";
   }
+  if (context.stale) return "[Atlas] 索引未核实，请运行 atlas index . 并检查知识来源；不要沿用旧节点。"
+    .slice(0, context.maxContextChars);
   if (context.results.length === 0) return context.decisionIntent
     ? `[Atlas 决策] 未找到符合 ${context.decisionIntent} 的已分类决定；这不证明不存在。用默认 all 检索未分类文档，并核对代码与当前证据。`
-    : "";
+    : localNotice(context.localCoverage).slice(0, context.maxContextChars || DEFAULT_LIMITS.maxContextChars);
   const stateSuffix = context.routeState?.branchId
     ? `; branch=${context.routeState.branchId}; branches=${context.routeState.branchCount}`
     : "";
   const header = mode === "focus"
     ? `[Atlas focus] project=${context.root}; branch=${context.routeState.branchId}; branches=${context.routeState.branchCount}`
     : `[Atlas route${mode === "route" || mode === "created" || mode === "unscoped" ? "" : `:${mode}`}] project=${context.root}${stateSuffix}`;
-  // 检索融合显式路由、语义向量与词面匹配。语义路能覆盖"措辞不同但语义相同"的请求，
-  // 而词法证据强度与正确性无关(实测:0/6 命中过、0/5 也失败过),所以无法用置信度门控
-  // 判断自己是否错了。诚实的做法是把这条限制说明白,把语义判断留给模型,而不是替它下结论。
-  const instruction = context.knowledgeChanged || mode === "refreshed"
-    ? "Atlas 已从更新后的索引刷新决策状态与行号，任务意图保持不变；请重新读取以下真源中的决策。提议、拒绝和被取代的内容均不是现行方案。"
+  const retrieval = context.mode === "hybrid"
+    ? "混合检索：显式读取链优先，语义相似度补充候选。"
+    : context.mode === "explicit" ? "按显式读取链返回，未请求嵌入。" : "本地检索：显式路由与词面匹配，未使用语义向量。";
+  const instruction = mode === "suggestions"
+    ? "以下路径只供核对，未建立活动分支，已有焦点不变。先对照对象与条件，不要重复路由或加载技能；候选不是答案。"
+    : context.knowledgeChanged || mode === "refreshed"
+    ? "Atlas 已核对知识来源、章节与决策状态，任务意图保持不变；请重新读取以下真源，不沿用旧行号。提议、拒绝和被取代的内容均不是现行方案。"
     : mode === "focus"
-    ? `${hook ? "Atlas hook 已恢复" : "已恢复"}当前活动分支；继续使用以下知识节点，不要因当前一句话重新检索、重复读取或再次加载 Atlas skill。准备执行超出这些节点的新非平凡操作前，才使用完整会话意图运行 atlas route。`
+    ? `${hook ? "Atlas hook 已恢复" : "已恢复"}上次确认的分支，并非本轮新匹配。若用户刚澄清临时候选，以澄清为准。同一意图不要因当前一句话重新检索、重复读取或加载技能；准备执行分支外的新操作时才用完整意图运行 atlas route。`
     : mode === "expanded"
       ? "当前分支已扩展；只读取以下新增节点，旧节点保持有效。不要为同一意图再次运行 context/route/focus，也不要探测插件缓存或 Atlas skill 的版本路径。"
-      : `${hook ? "Atlas hook 已在模型开始工作前完成路由。" : "Atlas 路由已完成。"}以下路径/章节按相关度排序，融合了人工配置的显式路由、语义相似度与词面匹配三种信号。先按顺序读取；若它们与你的意图明显不符，直接做一次聚焦搜索（rg/find 一次即可），不要从候选里硬凑。不要为同一意图再次运行 context/route/focus，也不要探测插件缓存或 Atlas skill 的版本路径；易漂移事实仍以当前配置或运行态复核：`;
+      : `${hook ? "Atlas hook 已在模型开始工作前完成路由。" : "Atlas 路由已完成。"}${retrieval}先按顺序读取；若它们与你的意图明显不符，直接做一次聚焦搜索（rg/find 一次即可），不要从候选里硬凑。不要为同一意图再次运行 context/route/focus，也不要探测插件缓存或 Atlas skill 的版本路径；易漂移事实仍以当前配置或运行态复核：`;
   const lines = [header];
+  const notice = context.mode !== "hybrid" && localNotice(context.localCoverage);
+  if (notice) lines.push(notice);
   if (context.decisionIntent) lines.push(
     `[Atlas 决策意图] ${context.decisionIntent}：自动候选仅包含${context.decisionIntent === "current" ? " accepted" : " rejected/superseded"} 决策。` +
     "显式读取链仍按配置保留，可能包含其他状态；未分类文档请另用 all 检索。"
@@ -1297,6 +1665,9 @@ export function formatContext(context, { hook = false } = {}) {
         "不要把它们当作答案依据；应说明未找到，并转向代码、运行态或向用户确认。"
       );
     }
+  }
+  if (context.results.some((item) => item.match?.hints || item.match?.graph || item.match?.learning || item.match?.intent)) {
+    lines.push("[Atlas 线索] 回退经验、共现、近似拼写和引用不证明同义或调用关系。按用户原话核对对象、动作和口径；有偏差时用原话和项目用语做一次聚焦搜索，仍影响结论再确认。");
   }
   lines.push(instruction);
   // 逐条加入候选并把总长度控制在预算内。覆盖度提示与指令位于 lines 前部，
@@ -1332,6 +1703,10 @@ export function formatContext(context, { hook = false } = {}) {
   if (context.trellis) {
     lines.push("Trellis 适配：.trellis 仅提供任务意图、实施约束和历史证据，不覆盖 docs/代码/配置中的当前真源。");
   }
+  if (!context.decisionIntent && mode !== "focus" && !context.matchedRoutes?.length && context.mode !== "explicit") {
+    const tip = "仅在授权且实际回退后，用 atlas learn --report miss --alias 短称 报告未命中（口径不符改用 mismatch，无会话时加 --event ID）。核实后再学习；勿记敏感信息或整句提问。";
+    if (lines.join("\n").length + tip.length + 1 <= budget) lines.push(tip);
+  }
   return lines.join("\n").slice(0, context.maxContextChars || DEFAULT_LIMITS.maxContextChars);
 }
 
@@ -1357,7 +1732,9 @@ export function initProject(target, { trellis = false } = {}) {
 export function diagnose(projectRoot) {
   const project = loadProject(projectRoot);
   const cachePath = cachePathFor(project.root);
-  const cache = fs.existsSync(cachePath) ? readJson(cachePath) : null;
+  const cache = withCacheFile(cachePath, (stored) => stored && compatibleIndex(stored, project)
+    ? { scannedAt: stored.scannedAt, documents: stored.documents.map(({ path, knowledgeIssues }) => ({ path, knowledgeIssues })) }
+    : null);
   const projectHook = path.join(project.root, ".codex", "hooks.json");
   const trellis = fs.existsSync(path.join(project.root, ".trellis"));
   return {
@@ -1409,10 +1786,11 @@ export async function queryContextWithEmbedding({
 } = {}) {
   // 词法路径不走 cacheOnly：它是降级时的唯一来源，缓存缺失时必须能自建索引，
   // 否则降级会返回空结果而不是可用的词法结果。
-  const lexical = queryContext({ projectRoot, prompt, forceRefresh, decisionIntent });
-  const { index, config } = ensureIndex(projectRoot, false, true);
-  return enrichContextWithEmbedding(lexical, index, config, {
-    projectRoot, prompt, env, semanticWeight, routedWeight, lexicalWeight
+  return withIndex(projectRoot, { forceRefresh }, (current) => {
+    const lexical = queryContext({ projectRoot, prompt, decisionIntent }, current);
+    return enrichContextWithEmbedding(lexical, current.index, current.config, {
+      projectRoot, prompt, env, semanticWeight, routedWeight, lexicalWeight
+    });
   });
 }
 
@@ -1517,6 +1895,7 @@ async function enrichContextWithEmbedding(lexical, index, config, {
       ...result,
       score: item.score,
       match: {
+        ...result.match,
         type: "hybrid",
         lexicalRank: item.lex ?? null,
         semanticRank: item.sem ?? null
@@ -1550,30 +1929,40 @@ async function enrichContextWithEmbedding(lexical, index, config, {
  * 活动分支直接恢复，不对控制回复请求嵌入。首轮增强后的实际节点写入
  * 同一个会话图；只有显式 route 操作才能扩展或切换已有分支。
  */
-export async function queryHookContextWithEmbedding({
-  projectRoot,
-  prompt,
-  payload = {},
-  env = process.env
-}) {
-  const base = queryHookContext({ projectRoot, prompt, payload, env });
+export async function queryHookContextWithEmbedding(options) {
+  return withIndex(options.projectRoot, { hook: true }, (current) => hybridHook(options, current));
+}
 
-  if (["focus", "unchanged"].includes(base?.routeState?.mode)) return base;
+async function hybridHook({ projectRoot, prompt, payload = {}, env = process.env }, current) {
+  // A local miss in a hybrid request is not necessarily a failed retrieval.
+  const clarification = isClarificationReply(prompt);
+  const local = queryHookContext({ projectRoot, prompt, payload, env }, current, false);
+  if (local?.stale || controlReply.test(prompt) || (!clarification && ["focus", "unchanged"].includes(local?.routeState?.mode))) return local;
+  const base = local?.results.length ? local : null;
+  const established = base && base.routeState?.mode !== "suggestions";
+  // Suggestions are intentionally non-persistent. Do not let semantic ranking
+  // turn an explicit but partial/ambiguous correction into a new focus.
+  if (clarification && (!base || base.routeState?.mode === "suggestions")) return local;
 
   const sessionKey = resolveHookSessionKey(payload, env);
   const initialGraph = readSessionGraph(projectRoot, sessionKey);
-  const { index, config, cachePath } = ensureIndex(projectRoot, false, true);
+  const { index, config, cachePath } = current;
   const context = await enrichContextWithEmbedding(base ?? {
     root: index.root, cachePath, scannedAt: index.scannedAt, stats: index.stats,
     matchedRoutes: [], results: [],
     trellis: fs.existsSync(path.join(index.root, ".trellis")),
     maxContextChars: config.limits.maxContextChars
   }, index, config, { projectRoot, prompt, env });
-  if (!base && context.mode !== "hybrid") return null;
+  if (!base && context.mode !== "hybrid") return local;
   if (context.mode !== "hybrid" || context.results.length === 0) return context;
 
+  // An explicit clarification must be grounded locally before embeddings may
+  // switch a session. Semantic-only hits remain temporary and cannot replace
+  // the existing focus; ordinary no-match behavior still allows semantic first
+  // retrieval when there is no clarification.
+  if (clarification && (!base || context.coverage.verdict !== "covered")) return local;
   // 未覆盖的语义候选仍可作为提示，但不能建立一个以后只恢复、不再检索的分支。
-  if (!base && context.coverage.verdict !== "covered") return context;
+  if (!established && context.coverage.verdict !== "covered") return context;
   if (!sessionKey) return context;
   const latestGraph = readSessionGraph(projectRoot, sessionKey);
   // 网络等待期间若另一个 route 已扩展或切换分支，以更新后的意图为准。
@@ -1582,7 +1971,7 @@ export async function queryHookContextWithEmbedding({
   }
   const graph = latestGraph ?? newSessionGraph(projectRoot);
   let branch = graph.branches.find((item) => item.id === graph.activeBranchId);
-  if (branch) branch.nodes = context.results.map(sanitizeRouteResult);
+  if (branch && established) branch.nodes = context.results.map(sanitizeRouteResult);
   else {
     branch = createBranch(context, new Date().toISOString());
     graph.branches.push(branch);
@@ -1590,7 +1979,7 @@ export async function queryHookContextWithEmbedding({
   }
   writeSessionGraph(projectRoot, sessionKey, graph);
   return contextWithState(context, {
-    mode: base?.routeState?.mode ?? "created", branchId: branch.id,
+    mode: established ? base.routeState?.mode ?? "created" : "created", branchId: branch.id,
     branchCount: graph.branches.length, nodeCount: branch.nodes.length
   });
 }

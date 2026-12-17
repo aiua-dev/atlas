@@ -1,4 +1,74 @@
-import { resolveEmbeddingConfig } from "./embed-config.mjs";
+// Local evidence is not a probability or an embedding score. Count overlapping
+// Han n-grams once per character, and a structured identifier only as a whole.
+const filler = new Set("where what is the how to does do this are a an in of for and can i please which file document".split(" "));
+
+export function assessLocalCoverage(cleaned, terms, selected, rankScore) {
+  const top = selected[0];
+  if (!top) return { verdict: "uncovered", reason: "没有找到本地候选" };
+  if (top.learning) return top.learning.status === "active"
+    ? { verdict: "partial", reason: "有交叉核对过的回退经验，仍需确认本次口径" }
+    : { verdict: "weak", reason: "只有待核实的回退经验" };
+  const direct = new Set(top.matched.filter((item) => !item.via).map((item) => item.term));
+  const symbols = new Set(terms.filter((item) => item.symbol && !item.via).map((item) => item.term));
+  let total = 0, matched = 0, longestGap = 0, missingSymbol = false;
+  const parts = cleaned.replace(/请帮我|帮我|这个|有没有|支持吗|可以吗|一下|的|吗|呢|了/gu, " ")
+    .match(/[a-z0-9][a-z0-9_.:/-]*|\p{Script=Han}+/gu);
+  for (const token of new Set(parts)) {
+    if (token.length < 2 || filler.has(token)) continue;
+    if (!/^\p{Script=Han}/u.test(token)) {
+      total++;
+      if (direct.has(token)) matched++;
+      else if (symbols.has(token)) missingSymbol = true;
+      continue;
+    }
+    total += token.length;
+    if (direct.has(token)) { matched += token.length; continue; }
+    const covered = new Set();
+    for (let i = 0; i < token.length - 1; i++) {
+      for (const n of [2, 3]) {
+        if (i + n <= token.length && direct.has(token.slice(i, i + n))) {
+          for (let j = i; j < i + n; j++) covered.add(j);
+        }
+      }
+    }
+    matched += covered.size;
+    // Common words on both sides of a missing topic can inflate the ratio.
+    let gap = 0;
+    for (let i = 0; i < token.length; i++) {
+      gap = covered.has(i) ? 0 : gap + 1;
+      longestGap = Math.max(longestGap, gap);
+    }
+  }
+  const ratio = total ? matched / total : 0;
+  const result = (verdict, reason) => ({ verdict, reason, matched, total });
+  const exact = top.matched.some((item) => item.symbol && !item.via);
+  if (missingSymbol || longestGap >= 4) {
+    return result("weak", missingSymbol ? "首项未命中完整标识符" : "首项缺少一段连续的查询词");
+  }
+  if (ratio < 0.5 || (!exact && !top.keyHits && direct.size < 2)) {
+    return result("weak", "首项仅有零散命中或推测关联");
+  }
+  const next = selected[1];
+  if (next?.matched && !next.graph && rankScore(next) >= rankScore(top) * 0.95 &&
+      next.keyHits && top.keyHits && !top.citations) {
+    return result("ambiguous", "多个来源的直接命中接近，需对照适用范围");
+  }
+  if (ratio >= 0.8 && (exact || top.keyHits >= 2 || (top.keyHits && top.bodyHits))) {
+    return result("strong", "首项覆盖大部分原词，且有标题或标识符依据");
+  }
+  return result("partial", "仅有部分直接依据，需补查缺失条件");
+}
+
+export function localNotice(assessment) {
+  if (!assessment) return "";
+  const gap = assessment.repeatedGap;
+  const review = gap ? `[Atlas 回退] “${gap.alias}”有 ${gap.pending} 次待复核反馈。请核对项目用语与真源，不以次数认定同义。` : "";
+  if (assessment.verdict === "strong") return review;
+  const labels = { partial: "部分命中", weak: "依据弱", ambiguous: "多解", uncovered: "未命中", missing: "缺少有效索引" };
+  const next = assessment.verdict === "missing" ? "请先运行 atlas index .。" :
+    "这不证明答案存在或不存在；请聚焦搜索或核对代码，仍有关键歧义再确认。";
+  return `[Atlas 本地检索] ${labels[assessment.verdict]}：${assessment.reason}。${next}` + (review ? `\n${review}` : "");
+}
 
 /**
  * 无答案检测。

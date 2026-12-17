@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { composeInjection } from "../plugins/atlas/lib/inject.mjs";
 import {
   buildIndex, currentSessionFocus, queryContext, queryContextWithEmbedding,
   queryHookContextWithEmbedding, updateSessionRoute
@@ -78,6 +79,66 @@ test("混合检索保留词法定位的具体章节并遵守结果数量", async
   assert.equal(result.results[0].line, 3);
 });
 
+test("澄清的多解本地候选不被语义排序提升为新焦点", async (t) => {
+  const { options, root } = setup(t, { routes: false });
+  fs.writeFileSync(path.join(root, "docs/a.md"), "# 结算规则\nalpha contract\n");
+  fs.writeFileSync(path.join(root, "docs/b.md"), "# 结算规则\nbeta contract\n");
+  fs.writeFileSync(path.join(root, "docs/c.md"), "# Gamma\ngamma contract\n");
+  buildIndex(root);
+  const request = { ...options, payload: { session_id: "clarification-ambiguous-hybrid" } };
+  const first = await queryHookContextWithEmbedding({ ...request, prompt: "alpha contract" });
+  const oldPaths = first.results.map((result) => result.path);
+  const clarified = await queryHookContextWithEmbedding({ ...request, prompt: "我指的是结算规则" });
+  assert.equal(clarified.routeState.mode, "suggestions");
+  assert.equal(clarified.localCoverage.verdict, "ambiguous");
+  assert.deepEqual(currentSessionFocus(request).results.map((result) => result.path), oldPaths);
+  const restored = await queryHookContextWithEmbedding({ ...request, prompt: "继续" });
+  assert.equal(restored.routeState.mode, "focus");
+  assert.deepEqual(restored.results.map((result) => result.path), oldPaths);
+});
+
+test("澄清的模糊否定也不恢复旧焦点", async (t) => {
+  const { options } = setup(t, { routes: false });
+  const request = { ...options, payload: { session_id: "clarification-vague" } };
+  const first = await queryHookContextWithEmbedding({ ...request, prompt: "alpha contract" });
+  const oldPaths = first.results.map((result) => result.path);
+  for (const prompt of ["不是这个", "not this"]) {
+    const clarified = await queryHookContextWithEmbedding({ ...request, prompt });
+    assert.equal(clarified, null);
+    assert.deepEqual(currentSessionFocus(request).results.map((result) => result.path), oldPaths);
+  }
+});
+
+test("澄清无本地命中时语义候选不替换旧焦点", async (t) => {
+  const { options } = setup(t, { routes: false });
+  const request = { ...options, payload: { session_id: "clarification-hybrid" } };
+  const first = await queryHookContextWithEmbedding({ ...request, prompt: "alpha contract" });
+  assert.ok(currentSessionFocus(request));
+  const oldPaths = first.results.map((result) => result.path);
+  const clarified = await queryHookContextWithEmbedding({
+    ...request,
+    prompt: "我指的是一个完全没有记录的主题"
+  });
+  assert.equal(clarified, null);
+  assert.deepEqual(currentSessionFocus(request).results.map((result) => result.path), oldPaths);
+  const restored = await queryHookContextWithEmbedding({ ...request, prompt: "继续" });
+  assert.equal(restored.routeState.mode, "focus");
+  assert.deepEqual(restored.results.map((result) => result.path), oldPaths);
+});
+
+test("常见英文澄清会绕过焦点，普通 not-but 跟进仍恢复焦点", async (t) => {
+  const { options } = setup(t, { routes: false });
+  const request = { ...options, payload: { session_id: "clarification-english" } };
+  const first = await queryHookContextWithEmbedding({ ...request, prompt: "alpha contract" });
+  const oldPaths = first.results.map((result) => result.path);
+  const followUp = await queryHookContextWithEmbedding({ ...request, prompt: "not sure but continue" });
+  assert.equal(followUp.routeState.mode, "focus");
+  assert.deepEqual(followUp.results.map((result) => result.path), oldPaths);
+  const clarified = await queryHookContextWithEmbedding({ ...request, prompt: "I meant implementation constraint" });
+  assert.notEqual(clarified?.routeState?.mode, "focus");
+  assert.deepEqual(currentSessionFocus(request).results.map((result) => result.path), oldPaths);
+});
+
 test("语义首轮与活动分支一致，控制回复只恢复分支且不再请求嵌入", async (t) => {
   const { options, inputs } = setup(t, { routes: false });
   const request = { ...options, payload: { session_id: "semantic" } };
@@ -115,6 +176,21 @@ test("嵌入服务失败时完整保留词法结果", async (t) => {
   assert.deepEqual(actual.results, expected.results);
 });
 
+test("部分词面线索仅供核对：语义失败不建分支，覆盖后才能持久化", async (t) => {
+  const { options } = setup(t, { routes: false });
+  const request = { ...options, prompt: "alpha contract other?", payload: { session_id: "suggest" } };
+  const offline = t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+  const fallback = await queryHookContextWithEmbedding(request);
+  assert.equal(fallback.localCoverage.verdict, "partial");
+  assert.equal(fallback.routeState.mode, "suggestions");
+  assert.equal(currentSessionFocus(request), null);
+  offline.mock.restore();
+  const online = await queryHookContextWithEmbedding(request);
+  assert.equal(online.mode, "hybrid");
+  assert.equal(online.routeState.mode, "created");
+  assert.deepEqual(currentSessionFocus(request).results, online.results);
+});
+
 test("空缓存的 hook 不扫描知识文件，也不因 base 为空而抛错", async (t) => {
   const { options, root } = setup(t, { routes: false });
   const built = buildIndex(root);
@@ -139,4 +215,22 @@ test("嵌入等待期间的显式切换不被迟到的首轮结果覆盖", async
   assert.ok(switched);
   assert.deepEqual(delivered.results, switched.results);
   assert.deepEqual(currentSessionFocus(request).results, switched.results);
+});
+
+
+test("自动 hook 有凭据仍默认离线；显式启用后才允许语义补充", async (t) => {
+  const { root, inputs, options: { env } } = setup(t, { routes: false });
+  const request = { root, prompt: "alpha contract", env };
+  const local = await composeInjection(request);
+  assert.match(local, /本地检索/);
+  assert.match(local, /docs\/a\.md/);
+  assert.equal(await composeInjection({ ...request, prompt: "unrelated wording" }), "");
+  assert.equal(inputs.length, 0);
+
+  fs.writeFileSync(path.join(root, ".atlas/.env.local"), "ATLAS_EMBED_ENABLED=1\n");
+  const forcedLocal = await composeInjection({ ...request, env: { ...env, ATLAS_EMBED_ENABLED: "0" } });
+  assert.equal(forcedLocal, local);
+  assert.equal(inputs.length, 0);
+  assert.match(await composeInjection(request), /混合检索/);
+  assert.deepEqual(inputs.at(-1), [request.prompt]);
 });

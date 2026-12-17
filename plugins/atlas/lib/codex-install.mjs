@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { compareCodexCache } from "./codex-diagnostics.mjs";
 
 const MARKETPLACE = "atlas";
 const PLUGIN = `atlas@${MARKETPLACE}`;
@@ -26,16 +27,7 @@ function run(command, args, env) {
   return result.stdout;
 }
 
-/**
- * 容忍失败的执行。
- *
- * Codex 的 `plugin list` 与 `marketplace list` 是**查询**命令，但它们在
- * 存在失效注册时会整体报错（一个指向已消失目录的 marketplace 会让所有
- * plugin 子命令一起失败）。安装流程必须对这种状态有韧性，否则用户会在
- * 一个本可自愈的问题上前进不得。
- *
- * 因此查询与清理一律用容忍版本，只有最终的提交动作（add）才严格要求成功。
- */
+// Older Codex versions may lack JSON listings; stale roots may break plugin list.
 function tryRun(command, args, env) {
   const result = spawnSync(command, args, {
     encoding: "utf8",
@@ -55,7 +47,8 @@ function disableLegacySkill(codexHome) {
   const legacySkill = path.join(codexHome, "skills", "atlas", "SKILL.md");
   if (!fs.existsSync(configPath) || !fs.existsSync(legacySkill)) return false;
 
-  let config = fs.readFileSync(configPath, "utf8");
+  const before = fs.readFileSync(configPath, "utf8");
+  let config = before;
   const escapedPath = legacySkill.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const blockPattern = new RegExp(
     `(\\[\\[skills\\.config\\]\\]\\s*\\n(?:(?!\\n\\[).)*?path\\s*=\\s*["']${escapedPath}["'](?:(?!\\n\\[).)*?)(?=\\n\\[|$)`,
@@ -71,7 +64,10 @@ function disableLegacySkill(codexHome) {
   } else {
     config = `${config.trimEnd()}\n\n[[skills.config]]\npath = ${JSON.stringify(legacySkill)}\nenabled = false\n`;
   }
-  fs.writeFileSync(configPath, config, "utf8");
+  if (config !== before) {
+    if (fs.readFileSync(configPath, "utf8") !== before) throw new Error("Codex 配置已变化，未覆盖；请重新检查旧技能。");
+    fs.writeFileSync(configPath, config, "utf8");
+  }
   return true;
 }
 
@@ -87,29 +83,48 @@ export function installCodexPlugin({
     throw new Error(`npm 包内容不完整：${packageRoot}`);
   }
 
-  run(codexBin, ["--version"], env);
-
-  // 查询当前状态。失败不中断——多半是已有失效注册，后面会尝试清理。
-  const plugins = tryRun(codexBin, ["plugin", "list"], env);
-  const marketplaces = tryRun(codexBin, ["plugin", "marketplace", "list"], env);
-  const stateUnreadable = !plugins.ok || !marketplaces.ok;
-
-  // 清理旧注册。remove 在目标不存在时会失败，同样容忍。
-  if (plugins.ok && plugins.stdout.includes(PLUGIN)) {
-    tryRun(codexBin, ["plugin", "remove", PLUGIN], env);
-  } else if (!plugins.ok) {
-    tryRun(codexBin, ["plugin", "remove", PLUGIN], env);
-  }
-  if (
-    !marketplaces.ok ||
-    marketplaces.stdout.split(/\r?\n/).some((line) => line.trim().split(/\s+/)[0] === MARKETPLACE)
-  ) {
-    tryRun(codexBin, ["plugin", "marketplace", "remove", MARKETPLACE], env);
+  const help = run(codexBin, ["plugin", "add", "--help"], env);
+  if (!/(?:^|\s)--json(?:\s|$)/.test(help)) {
+    throw new Error("需要支持 codex plugin add --json 的 Codex CLI，未改动注册。");
   }
 
-  // 提交：这两步必须成功，否则注册没有生效。
-  run(codexBin, ["plugin", "marketplace", "add", packageRoot], env);
-  run(codexBin, ["plugin", "add", PLUGIN], env);
+  // Only migrate a known old root. An unreadable listing is not evidence
+  // that removing a working plugin (and its trust state) is safe.
+  const listing = tryRun(codexBin, ["plugin", "marketplace", "list", "--json"], env);
+  let currentSource;
+  if (listing.ok) {
+    const { marketplaces } = JSON.parse(listing.stdout);
+    const row = marketplaces.find((item) => item.name === MARKETPLACE);
+    if (row) currentSource = row.root ?? "";
+  } else {
+    const table = run(codexBin, ["plugin", "marketplace", "list"], env);
+    const row = table.split(/\r?\n/).map((line) => line.trim()).find((line) => /^atlas\s/.test(line));
+    currentSource = row?.replace(/^atlas\s+/, "");
+  }
+  if (currentSource !== undefined && !path.isAbsolute(currentSource)) throw new Error("无法确认 Codex marketplace 来源，未改动注册。");
+  const sameSource = currentSource && fs.existsSync(currentSource) &&
+    fs.realpathSync(currentSource) === fs.realpathSync(packageRoot);
+  let stateUnreadable = false;
+  if (!sameSource) {
+    if (currentSource) {
+      if (fs.existsSync(currentSource)) {
+        throw new Error(`Codex 已使用另一有效来源 ${currentSource}，未卸载插件。请从该来源更新或单独确认来源迁移。`);
+      }
+      const plugins = tryRun(codexBin, ["plugin", "list"], env);
+      stateUnreadable = !plugins.ok;
+      if (!plugins.ok || plugins.stdout.split(/\r?\n/).some((line) => line.trim().split(/\s+/)[0] === PLUGIN)) {
+        tryRun(codexBin, ["plugin", "remove", PLUGIN], env);
+      }
+      run(codexBin, ["plugin", "marketplace", "remove", MARKETPLACE], env);
+    }
+    run(codexBin, ["plugin", "marketplace", "add", packageRoot], env);
+  }
+  // Re-adding the same local source refreshes even a same-version cache.
+  const installed = JSON.parse(run(codexBin, ["plugin", "add", PLUGIN, "--json"], env));
+  if (installed.pluginId !== PLUGIN || !path.isAbsolute(installed.installedPath ?? "") ||
+      compareCodexCache(installed.installedPath, path.join(packageRoot, "plugins/atlas")).status !== "match") {
+    throw new Error("Codex 安装后缓存未通过校验，请运行 atlas doctor --codex-hooks --json");
+  }
   const legacyDisabled = disableLegacySkill(codexHome);
 
   return {

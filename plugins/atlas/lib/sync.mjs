@@ -261,7 +261,15 @@ export function syncTrellis(
           ? [claudeHookStatus, installClaudeHook]
           : [codexHookStatus, installCodexHook];
       const before = status(root);
-      if (before.registered && !before.legacyRegistered) {
+      if (platform === "claude" && !before.registered && !before.legacyRegistered && !before.error) {
+        const existing = ["local", "global"].map((scope) => claudeHookStatus(root, { scope }))
+          .find((s) => s.registered && !s.disabled && !s.outdated);
+        if (existing) {
+          hooks.push({ platform, status: "present", file: existing.file });
+          continue;
+        }
+      }
+      if (before.registered && !before.legacyRegistered && !before.duplicate) {
         hooks.push({ platform, status: "present", file: before.file });
         continue;
       }
